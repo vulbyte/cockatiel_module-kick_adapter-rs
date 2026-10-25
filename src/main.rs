@@ -53,20 +53,12 @@ async fn register_commands(
         module_name: module.clone(),
         module_instance_uuid7: instance.clone(),
         payload: Some(EnginePayload::Commands(Commands {
-            commands: vec![
-                Command {
-                    command_name: "ban".to_string(),
-                    command_flag: "!".to_string(),
-                    command_description: "ban a user".to_string(),
-                    command_flags: vec![],
-                },
-                Command {
-                    command_name: "timeout".to_string(),
-                    command_flag: "!".to_string(),
-                    command_description: "timeout a user".to_string(),
-                    command_flags: vec![],
-                },
-            ],
+            commands: vec![Command {
+                command_name: "timeout".to_string(),
+                command_flag: "!".to_string(),
+                command_description: "timeout a user".to_string(),
+                command_flags: vec![],
+            }],
             alert_on_unknown_command: false,
         })),
     };
@@ -75,7 +67,7 @@ async fn register_commands(
         let mut w = write.lock().await;
         let _ = w.send(WsMessage::Binary(cbuf.into())).await;
     }
-    info!("registered !ban / !timeout commands");
+    info!("registered !timeout command");
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
