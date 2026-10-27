@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-cockatiel-client = { git = "https://github.com/vulbyte/cockatiel_client-rs", rev = "16120ab927d35c14baf059d5be7d5c6bb37d78bc" }
+cockatiel-client = { path = "../../cockatiel_lib/rust/cockatiel-client" }
 tokio = { version = "1.38", features = ["full"] }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = "0.3"
@@ -17,3 +17,9 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 prost = "0.14"
 uuid = { version = "1", features = ["v4", "v7"] }
+rsa = { version = "0.9", features = ["pem"] }
+sha2 = { version = "0.10", features = ["oid"] }
+base64 = "0.22"
+
+[dev-dependencies]
+rand = "0.8"

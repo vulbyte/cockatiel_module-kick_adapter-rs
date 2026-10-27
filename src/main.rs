@@ -1,14 +1,21 @@
-use futures_util::{SinkExt, StreamExt};
-use prost::Message;
+use base64::Engine as _;
 use cockatiel_client::proto::container_for_engine::Payload as EnginePayload;
 use cockatiel_client::proto::container_for_module::Payload as ModulePayload;
 use cockatiel_client::proto::*;
 use cockatiel_client::{CockatielClient, PromptKind};
+use futures_util::{SinkExt, StreamExt};
+use prost::Message;
+use rsa::pkcs8::DecodePublicKey;
+use rsa::{Pkcs1v15Sign, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
     connect_async,
@@ -18,9 +25,7 @@ use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 type WsWriteHalf = futures_util::stream::SplitSink<
-    tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     WsMessage,
 >;
 
@@ -48,7 +53,7 @@ async fn register_commands(
         (id.auth.clone(), id.module.clone(), id.instance.clone())
     };
     let commands = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth.clone(),
         module_name: module.clone(),
         module_instance_uuid7: instance.clone(),
@@ -95,6 +100,52 @@ struct KickAdapterConfig {
     /// How often (seconds) the adapter polls Kick's channel API for live status.
     #[serde(default = "default_stream_poll_interval_secs")]
     stream_poll_interval_secs: u32,
+    /// Whether the Kick webhook listener is started. Kicks/subs arrive only
+    /// through webhooks; chat still uses the realtime Centrifugo socket.
+    #[serde(default)]
+    webhook_enabled: bool,
+    /// Address the webhook HTTP listener binds to.
+    #[serde(default = "default_webhook_bind")]
+    webhook_bind: String,
+    /// Path Kick posts events to (must match the subscribed webhook URL).
+    #[serde(default = "default_webhook_path")]
+    webhook_path: String,
+    /// Hard cap on the webhook request body, in bytes.
+    #[serde(default = "default_webhook_max_body_bytes")]
+    webhook_max_body_bytes: u32,
+    /// Best-effort POST to Kick's event-subscriptions API on startup.
+    #[serde(default = "default_webhook_auto_subscribe")]
+    webhook_auto_subscribe: bool,
+    /// Approximate USD micros credited per Kick.
+    #[serde(default = "default_kick_usd_micros")]
+    kick_usd_micros: i64,
+    /// USD micros credited per subscription month (4990 score).
+    #[serde(default = "default_kick_sub_usd_micros")]
+    kick_sub_usd_micros: i64,
+}
+
+fn default_webhook_bind() -> String {
+    "0.0.0.0:8099".to_string()
+}
+
+fn default_webhook_path() -> String {
+    "/kick/webhook".to_string()
+}
+
+fn default_webhook_max_body_bytes() -> u32 {
+    1_048_576
+}
+
+fn default_webhook_auto_subscribe() -> bool {
+    true
+}
+
+fn default_kick_usd_micros() -> i64 {
+    10_900
+}
+
+fn default_kick_sub_usd_micros() -> i64 {
+    4_990_000
 }
 
 /// Default interval (seconds) between Kick live-status polls.
@@ -127,6 +178,13 @@ impl Default for KickAdapterConfig {
             prompt_timeout_secs: 300,
             realtime_base_url: default_realtime_base_url(),
             stream_poll_interval_secs: 30,
+            webhook_enabled: false,
+            webhook_bind: default_webhook_bind(),
+            webhook_path: default_webhook_path(),
+            webhook_max_body_bytes: default_webhook_max_body_bytes(),
+            webhook_auto_subscribe: default_webhook_auto_subscribe(),
+            kick_usd_micros: default_kick_usd_micros(),
+            kick_sub_usd_micros: default_kick_sub_usd_micros(),
         }
     }
 }
@@ -214,6 +272,27 @@ fn backfill_adapter_config_defaults() {
     if ms.get("realtime_base_url").is_none() {
         ms["realtime_base_url"] = serde_json::json!(default_realtime_base_url());
     }
+    if ms.get("webhook_enabled").is_none() {
+        ms["webhook_enabled"] = serde_json::json!(false);
+    }
+    if ms.get("webhook_bind").is_none() {
+        ms["webhook_bind"] = serde_json::json!(default_webhook_bind());
+    }
+    if ms.get("webhook_path").is_none() {
+        ms["webhook_path"] = serde_json::json!(default_webhook_path());
+    }
+    if ms.get("webhook_max_body_bytes").is_none() {
+        ms["webhook_max_body_bytes"] = serde_json::json!(default_webhook_max_body_bytes());
+    }
+    if ms.get("webhook_auto_subscribe").is_none() {
+        ms["webhook_auto_subscribe"] = serde_json::json!(default_webhook_auto_subscribe());
+    }
+    if ms.get("kick_usd_micros").is_none() {
+        ms["kick_usd_micros"] = serde_json::json!(default_kick_usd_micros());
+    }
+    if ms.get("kick_sub_usd_micros").is_none() {
+        ms["kick_sub_usd_micros"] = serde_json::json!(default_kick_sub_usd_micros());
+    }
     let defaults: [(&str, i32); 12] = [
         ("default_timeout_secs", 300),
         ("http_timeout_secs", 15),
@@ -299,8 +378,7 @@ fn load_adapter_config() -> Option<KickAdapterConfig> {
     cfg.client_id = Some(std::env::var("KICK_CLIENT_ID").unwrap_or_default());
     cfg.client_secret = Some(std::env::var("KICK_CLIENT_SECRET").unwrap_or_default());
     cfg.oauth_token = Some(std::env::var("KICK_OAUTH_TOKEN").unwrap_or_default());
-    Some(cfg)
-    .filter(|c| {
+    Some(cfg).filter(|c| {
         !c.channel_name.as_deref().unwrap_or("").is_empty()
             && !c.client_id.as_deref().unwrap_or("").is_empty()
             && !c.client_secret.as_deref().unwrap_or("").is_empty()
@@ -322,7 +400,11 @@ fn save_adapter_config(
         .ok()
         .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
         .unwrap_or_else(|| json!({}));
-    if json_val.get("module_specific").and_then(|v| v.as_object()).is_none() {
+    if json_val
+        .get("module_specific")
+        .and_then(|v| v.as_object())
+        .is_none()
+    {
         json_val["module_specific"] = serde_json::json!({});
     }
     let ms = json_val["module_specific"].as_object_mut().unwrap();
@@ -445,7 +527,7 @@ async fn prompt_for_input(
         prompt_type: prompt_type as i32,
     };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth_token.to_string(),
         module_name: module_name.to_string(),
         module_instance_uuid7: instance_uuid.to_string(),
@@ -703,11 +785,7 @@ fn extract_chat_from_push(push: &serde_json::Value) -> Option<(String, String, s
     if content.is_empty() {
         return None;
     }
-    Some((
-        sender.to_string(),
-        content.to_string(),
-        data_json,
-    ))
+    Some((sender.to_string(), content.to_string(), data_json))
 }
 
 /// Forward one Kick chat message to the engine on the SAME
@@ -740,7 +818,7 @@ async fn send_chat_to_engine(
         (id.auth.clone(), id.instance.clone(), id.module.clone())
     };
     let container = cockatiel_client::proto::ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
@@ -752,6 +830,736 @@ async fn send_chat_to_engine(
             error!("Failed to send message to engine: {}", e);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Kick webhook ingestion (Kicks, subscriptions, gifted subscriptions)
+// ---------------------------------------------------------------------------
+
+const KICK_PUBLIC_KEY_URL: &str = "https://api.kick.com/public/v1/public-key";
+const KICK_EVENT_SUBSCRIPTIONS_URL: &str = "https://api.kick.com/public/v1/events/subscriptions";
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const WEBHOOK_IDEMPOTENCY_CAP: usize = 4096;
+const WEBHOOK_CONNECTION_TIMEOUT_SECS: u64 = 15;
+
+/// A normalized Kick donation event, ready to become the existing adapter
+/// donation `raw_data` contract and a `MessagePreProcess` chat payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DonationEvent {
+    user: String,
+    channel_id: String,
+    kind: String,
+    amount_micros: i64,
+    display: String,
+    message: String,
+    raw_message: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KickBroadcaster {
+    #[serde(default)]
+    channel_slug: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KickUserRef {
+    #[serde(default)]
+    username: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KickGift {
+    #[serde(default)]
+    amount: i64,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicksGiftedBody {
+    #[serde(default)]
+    broadcaster: KickBroadcaster,
+    #[serde(default)]
+    sender: KickUserRef,
+    #[serde(default)]
+    gift: KickGift,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SubscriptionBody {
+    #[serde(default)]
+    broadcaster: KickBroadcaster,
+    #[serde(default)]
+    subscriber: KickUserRef,
+    #[serde(default)]
+    duration: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SubscriptionGiftsBody {
+    #[serde(default)]
+    broadcaster: KickBroadcaster,
+    #[serde(default)]
+    gifter: KickUserRef,
+    #[serde(default)]
+    giftees: Vec<KickUserRef>,
+}
+
+fn kick_user_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "Anonymous".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn kick_channel_id(broadcaster: &KickBroadcaster, fallback: &str) -> String {
+    let slug = broadcaster.channel_slug.trim();
+    if slug.is_empty() {
+        fallback.to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+/// Parse a Kick webhook event into a donation. Unknown event types are ignored
+/// (`Ok(None)`); malformed payloads for known events are errors.
+fn parse_kick_event(
+    event_type: &str,
+    body: &[u8],
+    cfg: &KickAdapterConfig,
+) -> Result<Option<DonationEvent>, serde_json::Error> {
+    let fallback_channel = cfg.channel_name.as_deref().unwrap_or("");
+    match event_type {
+        "kicks.gifted" => {
+            let payload: KicksGiftedBody = serde_json::from_slice(body)?;
+            let amount = payload.gift.amount;
+            let display = format!("{amount} Kicks");
+            let message = payload.gift.message;
+            let raw_message = if display.trim().is_empty() {
+                message.clone()
+            } else {
+                display.clone()
+            };
+            Ok(Some(DonationEvent {
+                user: kick_user_name(&payload.sender.username),
+                channel_id: kick_channel_id(&payload.broadcaster, fallback_channel),
+                kind: "kick".to_string(),
+                amount_micros: amount.saturating_mul(cfg.kick_usd_micros),
+                display,
+                message,
+                raw_message,
+            }))
+        }
+        "channel.subscription.new" | "channel.subscription.renewal" => {
+            let payload: SubscriptionBody = serde_json::from_slice(body)?;
+            let user = kick_user_name(&payload.subscriber.username);
+            let months = payload.duration.max(1);
+            let display = format!("Kick sub ({months} months)");
+            let action = if event_type == "channel.subscription.renewal" {
+                "renewed"
+            } else {
+                "subscribed"
+            };
+            let message = format!("{user} {action} for {months} month(s)");
+            Ok(Some(DonationEvent {
+                user,
+                channel_id: kick_channel_id(&payload.broadcaster, fallback_channel),
+                kind: "sub".to_string(),
+                amount_micros: months.saturating_mul(cfg.kick_sub_usd_micros),
+                raw_message: display.clone(),
+                display,
+                message,
+            }))
+        }
+        "channel.subscription.gifts" => {
+            let payload: SubscriptionGiftsBody = serde_json::from_slice(body)?;
+            let user = kick_user_name(&payload.gifter.username);
+            let count = payload.giftees.len().max(1) as i64;
+            let display = format!("{count} gifted sub(s)");
+            let message = format!("{user} gifted {count} sub(s)");
+            Ok(Some(DonationEvent {
+                user,
+                channel_id: kick_channel_id(&payload.broadcaster, fallback_channel),
+                kind: "gift".to_string(),
+                amount_micros: count.saturating_mul(cfg.kick_sub_usd_micros),
+                raw_message: display.clone(),
+                display,
+                message,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Serialize an event in the engine's established donation `raw_data` format.
+fn donation_json_bytes(event: &DonationEvent) -> Vec<u8> {
+    json!({
+        "donation": {
+            "kind": event.kind,
+            "amount_micros": event.amount_micros,
+            "currency": "USD",
+            "display": event.display,
+            "message": event.message,
+        }
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Forward a webhook donation through `MessagePreProcess`, exactly like chat.
+async fn send_donation_to_engine(
+    write_ws: &Arc<tokio::sync::Mutex<WsWriteHalf>>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    event: &DonationEvent,
+) {
+    let pre_process = MessagePreProcess {
+        audio: vec![],
+        audio_type: String::new(),
+        message_uuid7: String::new(),
+        raw_message: Some(ChatMessage {
+            platform: "kick".into(),
+            raw_data: donation_json_bytes(event),
+            raw_message: event.raw_message.clone(),
+            user_uuid7: event.user.clone(),
+            command: None,
+            channel_id: event.channel_id.clone(),
+            user_data: None,
+        }),
+    };
+    let (auth, instance, module) = {
+        let id = identity.lock().await;
+        (id.auth.clone(), id.instance.clone(), id.module.clone())
+    };
+    let container = cockatiel_client::proto::ContainerForEngine {
+        version: 3,
+        auth_token: auth,
+        module_name: module,
+        module_instance_uuid7: instance,
+        payload: Some(EnginePayload::MessagePreProcess(pre_process)),
+    };
+    let mut buf = Vec::new();
+    if container.encode(&mut buf).is_ok() {
+        if let Err(e) = write_ws.lock().await.send(WsMessage::Binary(buf)).await {
+            error!("Failed to send donation to engine: {}", e);
+        }
+    }
+}
+
+// --- Minimal HTTP/1.1 request parsing --------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpParseError {
+    BadRequest,
+    PayloadTooLarge,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpParseOutcome {
+    Incomplete,
+    Complete(ParsedHttpRequest),
+}
+
+fn find_header_end(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+/// Parse a complete-or-partial HTTP/1.x request. Returns `Incomplete` until the
+/// headers and declared body are present. Extra headers are ignored; chunked
+/// bodies are not supported (Kick sends Content-Length).
+fn parse_http_request(raw: &[u8], max_body: usize) -> Result<HttpParseOutcome, HttpParseError> {
+    let Some(header_end) = find_header_end(raw) else {
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(HttpParseError::BadRequest);
+        }
+        return Ok(HttpParseOutcome::Incomplete);
+    };
+    if header_end > MAX_HTTP_HEADER_BYTES {
+        return Err(HttpParseError::BadRequest);
+    }
+    let head = std::str::from_utf8(&raw[..header_end]).map_err(|_| HttpParseError::BadRequest)?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or(HttpParseError::BadRequest)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or(HttpParseError::BadRequest)?.to_string();
+    let path = parts.next().ok_or(HttpParseError::BadRequest)?.to_string();
+    let version = parts.next().ok_or(HttpParseError::BadRequest)?;
+    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+        return Err(HttpParseError::BadRequest);
+    }
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_once(':').ok_or(HttpParseError::BadRequest)?;
+        headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+    }
+
+    let content_length = match headers.get("content-length") {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| HttpParseError::BadRequest)?,
+        None => 0,
+    };
+    if content_length > max_body {
+        return Err(HttpParseError::PayloadTooLarge);
+    }
+    let body_start = header_end + 4;
+    let body_end = body_start
+        .checked_add(content_length)
+        .ok_or(HttpParseError::PayloadTooLarge)?;
+    if raw.len() < body_end {
+        return Ok(HttpParseOutcome::Incomplete);
+    }
+    Ok(HttpParseOutcome::Complete(ParsedHttpRequest {
+        method,
+        path,
+        headers,
+        body: raw[body_start..body_end].to_vec(),
+    }))
+}
+
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+    max_body: usize,
+) -> Result<ParsedHttpRequest, HttpParseError> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let HttpParseOutcome::Complete(request) = parse_http_request(&raw, max_body)? {
+            return Ok(request);
+        }
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| HttpParseError::BadRequest)?;
+        if read == 0 {
+            return Err(HttpParseError::BadRequest);
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        if raw.len()
+            > max_body
+                .saturating_add(MAX_HTTP_HEADER_BYTES)
+                .saturating_add(4)
+        {
+            return Err(HttpParseError::PayloadTooLarge);
+        }
+    }
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Error",
+    }
+}
+
+async fn respond_http(stream: &mut tokio::net::TcpStream, status: u16) -> std::io::Result<()> {
+    let reason = status_reason(status);
+    let body = format!("{status} {reason}\n");
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
+}
+
+// --- RSA signature verification --------------------------------------------
+
+/// Verify Kick's detached PKCS#1 v1.5 SHA-256 signature over
+/// `"{message_id}.{timestamp}.{body}"`.
+fn verify_signature_with_key(
+    key: &RsaPublicKey,
+    message_id: &str,
+    timestamp: &str,
+    body: &[u8],
+    signature: &[u8],
+) -> bool {
+    let mut signed = Vec::with_capacity(message_id.len() + timestamp.len() + body.len() + 2);
+    signed.extend_from_slice(message_id.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(timestamp.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(body);
+    let digest = Sha256::digest(&signed);
+    key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, signature)
+        .is_ok()
+}
+
+async fn fetch_kick_public_key(
+    client: &reqwest::Client,
+) -> Result<RsaPublicKey, Box<dyn std::error::Error + Send + Sync>> {
+    let response = client.get(KICK_PUBLIC_KEY_URL).send().await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("Kick public-key fetch {status}: {text}").into());
+    }
+    let pem = response.text().await?;
+    RsaPublicKey::from_public_key_pem(pem.trim())
+        .map_err(|e| format!("Kick public-key parse failed: {e}").into())
+}
+
+#[derive(Clone)]
+struct WebhookVerifier {
+    client: reqwest::Client,
+    key: Arc<tokio::sync::RwLock<Option<RsaPublicKey>>>,
+}
+
+impl WebhookVerifier {
+    fn new(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            key: Arc::new(tokio::sync::RwLock::new(None)),
+        }
+    }
+
+    async fn load_initial(&self) {
+        match fetch_kick_public_key(&self.client).await {
+            Ok(key) => {
+                *self.key.write().await = Some(key);
+                info!("Fetched Kick webhook public key");
+            }
+            Err(e) => warn!("Could not fetch Kick webhook public key at startup: {e}"),
+        }
+    }
+
+    async fn verify(
+        &self,
+        message_id: &str,
+        timestamp: &str,
+        body: &[u8],
+        signature_b64: &str,
+    ) -> bool {
+        let Ok(signature) = base64::engine::general_purpose::STANDARD.decode(signature_b64) else {
+            return false;
+        };
+        let cached = self.key.read().await.clone();
+        if let Some(key) = cached.as_ref() {
+            if verify_signature_with_key(key, message_id, timestamp, body, &signature) {
+                return true;
+            }
+        }
+        // Kick rotates keys: refetch exactly once then retry.
+        match fetch_kick_public_key(&self.client).await {
+            Ok(key) => {
+                let valid =
+                    verify_signature_with_key(&key, message_id, timestamp, body, &signature);
+                *self.key.write().await = Some(key);
+                valid
+            }
+            Err(e) => {
+                warn!("Kick public-key refetch failed during verification: {e}");
+                false
+            }
+        }
+    }
+}
+
+// --- Idempotency ------------------------------------------------------------
+
+#[derive(Debug)]
+struct IdempotencyCache {
+    cap: usize,
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl IdempotencyCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
+    fn insert(&mut self, id: &str) {
+        while self.order.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        self.order.push_back(id.to_string());
+        self.seen.insert(id.to_string());
+    }
+}
+
+// --- Webhook server + subscription -----------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_webhook_connection(
+    mut stream: tokio::net::TcpStream,
+    path: &str,
+    max_body: usize,
+    verifier: &WebhookVerifier,
+    dedupe: &Arc<tokio::sync::Mutex<IdempotencyCache>>,
+    write_ws: &Arc<tokio::sync::Mutex<WsWriteHalf>>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    cfg: &KickAdapterConfig,
+) {
+    let request = match read_http_request(&mut stream, max_body).await {
+        Ok(request) => request,
+        Err(HttpParseError::PayloadTooLarge) => {
+            let _ = respond_http(&mut stream, 413).await;
+            return;
+        }
+        Err(HttpParseError::BadRequest) => {
+            let _ = respond_http(&mut stream, 400).await;
+            return;
+        }
+    };
+
+    if request.method != "POST" {
+        let _ = respond_http(&mut stream, 400).await;
+        return;
+    }
+    let request_path = request.path.split('?').next().unwrap_or("");
+    if request_path != path {
+        let _ = respond_http(&mut stream, 404).await;
+        return;
+    }
+
+    let message_id = request
+        .headers
+        .get("kick-event-message-id")
+        .cloned()
+        .unwrap_or_default();
+    let timestamp = request
+        .headers
+        .get("kick-event-message-timestamp")
+        .cloned()
+        .unwrap_or_default();
+    let signature = request
+        .headers
+        .get("kick-event-signature")
+        .cloned()
+        .unwrap_or_default();
+    if message_id.is_empty() || timestamp.is_empty() || signature.is_empty() {
+        let _ = respond_http(&mut stream, 400).await;
+        return;
+    }
+
+    if !verifier
+        .verify(&message_id, &timestamp, &request.body, &signature)
+        .await
+    {
+        warn!("Rejected Kick webhook with invalid signature (message {message_id})");
+        let _ = respond_http(&mut stream, 401).await;
+        return;
+    }
+
+    let event_type = request
+        .headers
+        .get("kick-event-type")
+        .cloned()
+        .unwrap_or_default();
+    // Hold the dedupe lock across parse+insert. A malformed event must NOT be
+    // recorded as seen: Kick's retry has to be processed, not answered 200.
+    let mut dedupe = dedupe.lock().await;
+    if dedupe.contains(&message_id) {
+        info!("Ignoring duplicate Kick webhook {message_id}");
+        let _ = respond_http(&mut stream, 200).await;
+        return;
+    }
+    match parse_kick_event(&event_type, &request.body, cfg) {
+        Ok(Some(event)) => {
+            dedupe.insert(&message_id);
+            drop(dedupe);
+            info!(
+                "[Kick webhook] {} {} amount_micros={}",
+                event_type, event.user, event.amount_micros
+            );
+            send_donation_to_engine(write_ws, identity, &event).await;
+            let _ = respond_http(&mut stream, 200).await;
+        }
+        Ok(None) => {
+            dedupe.insert(&message_id);
+            drop(dedupe);
+            info!("Ignoring unhandled Kick webhook event type '{event_type}'");
+            let _ = respond_http(&mut stream, 200).await;
+        }
+        Err(e) => {
+            drop(dedupe);
+            warn!("Malformed Kick webhook '{event_type}' payload: {e}");
+            let _ = respond_http(&mut stream, 400).await;
+        }
+    }
+}
+
+const KICK_WEBHOOK_EVENTS: [&str; 4] = [
+    "kicks.gifted",
+    "channel.subscription.new",
+    "channel.subscription.renewal",
+    "channel.subscription.gifts",
+];
+
+async fn subscribe_kick_events(client: &reqwest::Client) -> Result<(), String> {
+    let token = std::env::var("KICK_OAUTH_TOKEN").unwrap_or_default();
+    if token.trim().is_empty() {
+        warn!(
+            "Kick webhook auto-subscribe skipped: KICK_OAUTH_TOKEN is empty \
+             (a user token with events:subscribe is required)"
+        );
+        return Ok(());
+    }
+    let token = token.trim();
+
+    // Restarts must not pile up duplicate subscriptions. Ask Kick what is
+    // already registered; if the list call fails, fall through and let the
+    // POST report the real error.
+    let mut missing: Vec<&str> = KICK_WEBHOOK_EVENTS.to_vec();
+    match client
+        .get(KICK_EVENT_SUBSCRIPTIONS_URL)
+        .bearer_auth(token)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {
+            #[derive(Deserialize)]
+            struct Row {
+                #[serde(default)]
+                event: String,
+            }
+            #[derive(Deserialize)]
+            struct Body {
+                #[serde(default)]
+                data: Vec<Row>,
+            }
+            if let Ok(body) = response.json::<Body>().await {
+                missing.retain(|wanted| !body.data.iter().any(|row| row.event == *wanted));
+            }
+        }
+        Ok(response) => {
+            warn!("Kick event subscription list returned {}", response.status());
+        }
+        Err(e) => warn!("Kick event subscription list failed: {e}"),
+    }
+    if missing.is_empty() {
+        info!("Kick webhook events already subscribed");
+        return Ok(());
+    }
+
+    let events: Vec<serde_json::Value> = missing
+        .iter()
+        .map(|name| json!({"name": name, "version": 1}))
+        .collect();
+    let body = json!({"events": events, "method": "webhook"});
+    let response = client
+        .post(KICK_EVENT_SUBSCRIPTIONS_URL)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("event subscription request failed: {e}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("event subscription {status}: {text}"));
+    }
+    info!("Subscribed Kick webhook events: {}", missing.join(", "));
+    Ok(())
+}
+
+fn spawn_webhook_tasks(
+    cfg: Arc<KickAdapterConfig>,
+    http_client: reqwest::Client,
+    write_ws: Arc<tokio::sync::Mutex<WsWriteHalf>>,
+    identity: Arc<tokio::sync::Mutex<EngineIdentity>>,
+) {
+    static WEBHOOK_STARTED: AtomicBool = AtomicBool::new(false);
+    if !cfg.webhook_enabled {
+        return;
+    }
+    // The configure loop can rerun after credential rejection. A second bind
+    // would fail and spam the log, and a second subscription is pointless.
+    if WEBHOOK_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    if cfg.webhook_auto_subscribe {
+        let client = http_client.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = subscribe_kick_events(&client).await {
+                    warn!("Kick webhook auto-subscribe failed: {e}");
+                }
+                // Re-check periodically: Kick unsubscribes apps that keep
+                // failing delivery, and an operator can rotate credentials.
+                tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+            }
+        });
+    }
+
+    let verifier = WebhookVerifier::new(http_client);
+    tokio::spawn(async move {
+        verifier.load_initial().await;
+        let bind = cfg.webhook_bind.clone();
+        let listener = match tokio::net::TcpListener::bind(&bind).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                error!("Failed to bind Kick webhook listener on {bind}: {e}");
+                return;
+            }
+        };
+        info!("Kick webhook listener bound on {bind}{}", cfg.webhook_path);
+        let dedupe = Arc::new(tokio::sync::Mutex::new(IdempotencyCache::new(
+            WEBHOOK_IDEMPOTENCY_CAP,
+        )));
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    warn!("Kick webhook accept failed: {e}");
+                    continue;
+                }
+            };
+            let path = cfg.webhook_path.clone();
+            let max_body = cfg.webhook_max_body_bytes as usize;
+            let verifier = verifier.clone();
+            let dedupe = dedupe.clone();
+            let write_ws = write_ws.clone();
+            let identity = identity.clone();
+            let cfg = cfg.clone();
+            tokio::spawn(async move {
+                let handler = handle_webhook_connection(
+                    stream, &path, max_body, &verifier, &dedupe, &write_ws, &identity, &cfg,
+                );
+                if tokio::time::timeout(
+                    Duration::from_secs(WEBHOOK_CONNECTION_TIMEOUT_SECS),
+                    handler,
+                )
+                .await
+                .is_err()
+                {
+                    warn!("Kick webhook connection from {peer} timed out");
+                }
+            });
+        }
+    });
 }
 
 /// One Centrifugo session: negotiate URL/token, accept the chat, connect and
@@ -1043,18 +1851,20 @@ async fn push_channel_stats(
         (id.auth.clone(), id.module.clone(), id.instance.clone())
     };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
-        payload: Some(EnginePayload::ChannelStats(cockatiel_client::proto::ChannelStats {
-            platform: platform.to_string(),
-            channel: channel.to_string(),
-            viewers: viewers,
-            is_live,
-            title: title.to_string(),
-            updated_at: now_unix_millis(),
-        })),
+        payload: Some(EnginePayload::ChannelStats(
+            cockatiel_client::proto::ChannelStats {
+                platform: platform.to_string(),
+                channel: channel.to_string(),
+                viewers: viewers,
+                is_live,
+                title: title.to_string(),
+                updated_at: now_unix_millis(),
+            },
+        )),
     };
     let mut buf = Vec::new();
     if container.encode(&mut buf).is_ok() {
@@ -1085,7 +1895,7 @@ async fn emit_stream_start(
         (id.auth.clone(), id.module.clone(), id.instance.clone())
     };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
@@ -1115,39 +1925,23 @@ fn spawn_stream_monitor(
 ) {
     tokio::spawn(async move {
         let mut was_live = false;
-        let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs.max(1) as u64));
+        let mut interval =
+            tokio::time::interval(Duration::from_secs(poll_interval_secs.max(1) as u64));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await; // burn the immediate first tick
         loop {
             interval.tick().await;
             match fetch_stream_status(&client, &channel).await {
                 Ok(Some((started_at, title, viewers))) => {
-                    push_channel_stats(
-                        &write,
-                        &identity,
-                        "kick",
-                        &channel,
-                        viewers,
-                        true,
-                        &title,
-                    )
-                    .await;
+                    push_channel_stats(&write, &identity, "kick", &channel, viewers, true, &title)
+                        .await;
                     if should_emit_stream_start(was_live, true) {
                         emit_stream_start(&write, &identity, &channel, &started_at, &title).await;
                     }
                     was_live = true;
                 }
                 Ok(None) => {
-                    push_channel_stats(
-                        &write,
-                        &identity,
-                        "kick",
-                        &channel,
-                        0,
-                        false,
-                        "",
-                    )
-                    .await;
+                    push_channel_stats(&write, &identity, "kick", &channel, 0, false, "").await;
                     was_live = false;
                 }
                 Err(_) => {} // failed poll — skip this tick quietly
@@ -1177,7 +1971,9 @@ async fn apply_kick_stream_control(
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     if oauth_token.is_empty() {
-        return Err("no Kick token — set KICK_OAUTH_TOKEN to a user token with channel:write".to_string());
+        return Err(
+            "no Kick token — set KICK_OAUTH_TOKEN to a user token with channel:write".to_string(),
+        );
     }
     if title.is_empty() {
         // Kick has no schedule API; report it rather than silently dropping it.
@@ -1227,7 +2023,7 @@ async fn kick_stream_control_task(
             (id.auth.clone(), id.module.clone(), id.instance.clone())
         };
         let query = ContainerForEngine {
-            version: 2,
+            version: 3,
             auth_token: auth.clone(),
             module_name: module.clone(),
             module_instance_uuid7: instance.clone(),
@@ -1247,21 +2043,29 @@ async fn kick_stream_control_task(
                 continue;
             }
         }
-        let control = match tokio::time::timeout(Duration::from_secs(10), schedule_rx.recv()).await {
+        let control = match tokio::time::timeout(Duration::from_secs(10), schedule_rx.recv()).await
+        {
             Ok(Some(v)) => v,
             _ => continue,
         };
-        let revision = control.get("revision").and_then(|v| v.as_u64()).unwrap_or(0);
+        let revision = control
+            .get("revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         if revision == 0 || revision == last_applied {
             continue;
         }
         let token_now = token.lock().await.clone();
-        let (ok, message) = match apply_kick_stream_control(&http_client, &token_now, &control).await {
-            Ok(m) => (true, m),
-            Err(e) => (false, e),
-        };
+        let (ok, message) =
+            match apply_kick_stream_control(&http_client, &token_now, &control).await {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            };
         last_applied = revision;
-        info!("[stream-control] rev {} applied={} — {}", revision, ok, message);
+        info!(
+            "[stream-control] rev {} applied={} — {}",
+            revision, ok, message
+        );
         let status = json!({
             "platform": "kick",
             "revision": revision,
@@ -1269,7 +2073,7 @@ async fn kick_stream_control_task(
             "message": message,
         });
         let report = ContainerForEngine {
-            version: 2,
+            version: 3,
             auth_token: auth,
             module_name: module,
             module_instance_uuid7: instance,
@@ -1344,13 +2148,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shared session identity: the read loop AND the platform send path read
     // the CURRENT token/instance here, so a reconnect (which swaps this) never
     // leaves stale credentials behind.
-    let identity: Arc<tokio::sync::Mutex<EngineIdentity>> = Arc::new(tokio::sync::Mutex::new(
-        EngineIdentity {
+    let identity: Arc<tokio::sync::Mutex<EngineIdentity>> =
+        Arc::new(tokio::sync::Mutex::new(EngineIdentity {
             auth: cockatiel.auth_token.clone(),
             instance: cockatiel.instance_uuid7.clone(),
             module: cockatiel.config.module_name.clone(),
-        },
-    ));
+        }));
 
     // Initial identity, used by the (one-time) setup phase prompts. Runtime
     // sends read the CURRENT identity from the shared handle instead.
@@ -1377,7 +2180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shared OAuth token: the configure loop refreshes it each iteration and
     // the outbound worker uses the latest value for platform sends. It's a
     // tokio Mutex so no `.lock().unwrap()` can panic a task on a poisoned lock.
-    let shared_token: Arc<tokio::sync::Mutex<String>> = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let shared_token: Arc<tokio::sync::Mutex<String>> =
+        Arc::new(tokio::sync::Mutex::new(String::new()));
     let token_for_task = shared_token.clone();
     let client_clone = http_client.clone();
     let write_task = write_ws_cockatiel.clone();
@@ -1417,7 +2221,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             while let Some(msg) = read.next().await {
                 match msg {
                     Ok(WsMessage::Binary(data)) => {
-                        if let Ok(container) = cockatiel_client::proto::ContainerForModule::decode(data.as_ref()) {
+                        if let Ok(container) =
+                            cockatiel_client::proto::ContainerForModule::decode(data.as_ref())
+                        {
                             // Use the CURRENT session identity (a reconnect swaps it).
                             let (auth, instance, module) = {
                                 let id = identity_task.lock().await;
@@ -1428,7 +2234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // Answer the engine's liveness probe with our auth
                                 // token so a quiet period never severs us.
                                 let reply = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth.clone(),
                                     module_name: module.clone(),
                                     module_instance_uuid7: instance.clone(),
@@ -1441,32 +2247,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let mut w = write_task.lock().await;
                                     let _ = w.send(WsMessage::Binary(buf.into())).await;
                                 }
-                            } else if let Some(ModulePayload::SendToPlatforms(send)) = container.payload {
+                            } else if let Some(ModulePayload::SendToPlatforms(send)) =
+                                container.payload
+                            {
                                 // Bounded handoff to the outbound worker — never
                                 // block the read loop and never spawn a task per
                                 // message. Overflow is dropped with a warning.
                                 match outbound_tx.try_send(send.msg) {
                                     Ok(()) => {}
                                     Err(mpsc::error::TrySendError::Full(_)) => {
-                                        warn!("Outbound Kick queue full — dropping platform message");
+                                        warn!(
+                                            "Outbound Kick queue full — dropping platform message"
+                                        );
                                     }
                                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                                        error!("Outbound Kick queue closed — platform message dropped");
+                                        error!(
+                                            "Outbound Kick queue closed — platform message dropped"
+                                        );
                                     }
                                 }
-                            } else if let Some(ModulePayload::PromptResponse(resp)) = container.payload {
+                            } else if let Some(ModulePayload::PromptResponse(resp)) =
+                                container.payload
+                            {
                                 // Forward operator answers to the awaiting prompt.
                                 let _ = prompt_tx_task.send(resp);
                             }
                             // Routed chat command: the engine parsed `!ban` / `!timeout`
                             // and delivered it here with the parsed Command attached.
-                            else if let Some(ModulePayload::MessagePreProcess(pre)) = container.payload {
+                            else if let Some(ModulePayload::MessagePreProcess(pre)) =
+                                container.payload
+                            {
                                 // Receipt ping: confirm delivery to the engine
                                 // IMMEDIATELY (pure ack, separate from the stage
                                 // echo below) so the engine doesn't resend.
                                 if !pre.message_uuid7.is_empty() {
                                     let receipt = ContainerForEngine {
-                                        version: 2,
+                                        version: 3,
                                         auth_token: auth.clone(),
                                         module_name: module.clone(),
                                         module_instance_uuid7: instance.clone(),
@@ -1480,25 +2296,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let _ = w.send(WsMessage::Binary(rbuf)).await;
                                     }
                                 }
-                                let Some(chat) = pre.raw_message else { continue };
-                                let Some(cmd) = chat.command.as_ref() else { continue };
+                                let Some(chat) = pre.raw_message else {
+                                    continue;
+                                };
+                                let Some(cmd) = chat.command.as_ref() else {
+                                    continue;
+                                };
                                 if cmd.command_name == "ban" || cmd.command_name == "timeout" {
                                     let author = chat
                                         .user_data
                                         .as_ref()
                                         .map(|u| u.username.clone())
                                         .unwrap_or_default();
-                                    if let Some((qid, payload)) = build_mod_query(&cmd.command_name, &chat.raw_message, &author, default_timeout_secs) {
+                                    if let Some((qid, payload)) = build_mod_query(
+                                        &cmd.command_name,
+                                        &chat.raw_message,
+                                        &author,
+                                        default_timeout_secs,
+                                    ) {
                                         let query = ContainerForEngine {
-                                            version: 2,
+                                            version: 3,
                                             auth_token: auth.clone(),
                                             module_name: module.clone(),
                                             module_instance_uuid7: instance.clone(),
-                                            payload: Some(EnginePayload::DatabaseQuery(DatabaseQuery {
-                                                query_id: qid,
-                                                sql: payload.to_string(),
-                                                params: vec![],
-                                            })),
+                                            payload: Some(EnginePayload::DatabaseQuery(
+                                                DatabaseQuery {
+                                                    query_id: qid,
+                                                    sql: payload.to_string(),
+                                                    params: vec![],
+                                                },
+                                            )),
                                         };
                                         let mut qbuf = Vec::new();
                                         if query.encode(&mut qbuf).is_ok() {
@@ -1520,16 +2347,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // uuid7 — the engine treats that as a NEW message ingest.
                                 if !pre.message_uuid7.is_empty() {
                                     let ack = ContainerForEngine {
-                                        version: 2,
+                                        version: 3,
                                         auth_token: auth.clone(),
                                         module_name: module.clone(),
                                         module_instance_uuid7: instance.clone(),
-                                        payload: Some(EnginePayload::MessagePreProcess(MessagePreProcess {
-                                            message_uuid7: pre.message_uuid7.clone(),
-                                            raw_message: Some(chat.clone()),
-                                            audio: vec![],
-                                            audio_type: String::new(),
-                                        })),
+                                        payload: Some(EnginePayload::MessagePreProcess(
+                                            MessagePreProcess {
+                                                message_uuid7: pre.message_uuid7.clone(),
+                                                raw_message: Some(chat.clone()),
+                                                audio: vec![],
+                                                audio_type: String::new(),
+                                            },
+                                        )),
                                     };
                                     let mut abuf = Vec::new();
                                     if ack.encode(&mut abuf).is_ok() {
@@ -1537,11 +2366,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let _ = w.send(WsMessage::Binary(abuf)).await;
                                     }
                                 }
-                            } else if let Some(ModulePayload::DatabaseQueryResult(res)) = container.payload {
+                            } else if let Some(ModulePayload::DatabaseQueryResult(res)) =
+                                container.payload
+                            {
                                 // A `stream_schedule` poll result: forward it to
                                 // the stream-control task, which owns the apply.
                                 if res.query_id == "stream_schedule" {
-                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&res.result_blob) {
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+                                        &res.result_blob,
+                                    ) {
                                         let _ = schedule_tx.try_send(v);
                                     }
                                 }
@@ -1641,68 +2474,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if channel_name.is_empty() {
-        if !force_prompt {
-            if let Some(saved) = load_adapter_config() {
-            if let Some(saved_name) = saved.channel_name {
-                let confirm = prompt_for_input(
-                    &write_ws_cockatiel,
-                    &mut prompt_rx,
-                    &auth_token,
-                    &module_name,
-                    &instance_uuid,
-                    "Use Saved Kick Configuration?",
-                    &format!(
-                        "A saved configuration was found for channel '{}'.\n\n\
+            if !force_prompt {
+                if let Some(saved) = load_adapter_config() {
+                    if let Some(saved_name) = saved.channel_name {
+                        let confirm = prompt_for_input(
+                            &write_ws_cockatiel,
+                            &mut prompt_rx,
+                            &auth_token,
+                            &module_name,
+                            &instance_uuid,
+                            "Use Saved Kick Configuration?",
+                            &format!(
+                                "A saved configuration was found for channel '{}'.\n\n\
                          Use this configuration?",
-                        saved_name
-                    ),
-                    // Empty input_label + boolean kind → true y/n prompt (y accepts, n/Esc
-                    // cancels). The caller treats Some(..) as "yes".
-                    "",
-                    PromptKind::Boolean,
-                    120,
-                )
-                .await;
+                                saved_name
+                            ),
+                            // Empty input_label + boolean kind → true y/n prompt (y accepts, n/Esc
+                            // cancels). The caller treats Some(..) as "yes".
+                            "",
+                            PromptKind::Boolean,
+                            120,
+                        )
+                        .await;
 
-                if let Some(choice) = confirm {
-                    if choice.trim().eq_ignore_ascii_case("y") || choice.trim().eq_ignore_ascii_case("yes") {
-                        channel_name = saved_name;
-                        client_id = saved.client_id.unwrap_or_default();
-                        client_secret = saved.client_secret.unwrap_or_default();
-                        oauth_token = saved.oauth_token.unwrap_or_default();
+                        if let Some(choice) = confirm {
+                            if choice.trim().eq_ignore_ascii_case("y")
+                                || choice.trim().eq_ignore_ascii_case("yes")
+                            {
+                                channel_name = saved_name;
+                                client_id = saved.client_id.unwrap_or_default();
+                                client_secret = saved.client_secret.unwrap_or_default();
+                                oauth_token = saved.oauth_token.unwrap_or_default();
+                            }
+                        }
                     }
                 }
             }
+        }
+
+        if channel_name.is_empty() {
+            let input = prompt_for_input(
+                &write_ws_cockatiel,
+                &mut prompt_rx,
+                &auth_token,
+                &module_name,
+                &instance_uuid,
+                "Kick Live Chat Configuration Required",
+                "Enter your Kick Channel Name / Username (e.g. vulbyte).",
+                "Kick Channel Name",
+                PromptKind::String,
+                adapter_config.prompt_timeout_secs,
+            )
+            .await;
+            if let Some(val) = input {
+                channel_name = val.trim().to_string();
             }
-        }
-    }
 
-    if channel_name.is_empty() {
-        let input = prompt_for_input(
-            &write_ws_cockatiel,
-            &mut prompt_rx,
-            &auth_token,
-            &module_name,
-            &instance_uuid,
-            "Kick Live Chat Configuration Required",
-            "Enter your Kick Channel Name / Username (e.g. vulbyte).",
-            "Kick Channel Name",
-            PromptKind::String,
-            adapter_config.prompt_timeout_secs,
-        )
-        .await;
-        if let Some(val) = input {
-            channel_name = val.trim().to_string();
-        }
-
-        let input = prompt_for_input(
-            &write_ws_cockatiel,
-            &mut prompt_rx,
-            &auth_token,
-            &module_name,
-            &instance_uuid,
-            "Kick Application Setup",
-            "Kick Application Setup (Required for bot replies/moderation):\n\n\
+            let input = prompt_for_input(
+                &write_ws_cockatiel,
+                &mut prompt_rx,
+                &auth_token,
+                &module_name,
+                &instance_uuid,
+                "Kick Application Setup",
+                "Kick Application Setup (Required for bot replies/moderation):\n\n\
              1. Go to: https://kick.com/settings/developer\n\
              2. Click 'Create new' with these exact settings:\n\
                 - Application Name:  tielbot\n\
@@ -1713,266 +2548,279 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              3. Copy your Client ID when prompted below.\n\n\
              Note: If you only want read-only monitoring, press Cancel to skip\n\
              credentials.",
-            "Client ID",
-            PromptKind::String,
-            adapter_config.prompt_timeout_secs,
-        )
-        .await;
-        if let Some(val) = input {
-            client_id = val.trim().to_string();
-        }
+                "Client ID",
+                PromptKind::String,
+                adapter_config.prompt_timeout_secs,
+            )
+            .await;
+            if let Some(val) = input {
+                client_id = val.trim().to_string();
+            }
 
-        if !client_id.is_empty() {
-            let input = prompt_for_input(
+            if !client_id.is_empty() {
+                let input = prompt_for_input(
+                    &write_ws_cockatiel,
+                    &mut prompt_rx,
+                    &auth_token,
+                    &module_name,
+                    &instance_uuid,
+                    "Kick Client Secret",
+                    "Enter the Client Secret for the Kick application above.",
+                    "Client Secret",
+                    PromptKind::Credential,
+                    adapter_config.prompt_timeout_secs,
+                )
+                .await;
+                if let Some(val) = input {
+                    client_secret = val.trim().to_string();
+                }
+
+                if !client_secret.is_empty() {
+                    info!("Requesting automated OAuth token from Kick API...");
+                    match fetch_app_access_token(&http_client, &client_id, &client_secret).await {
+                        Ok(token) => {
+                            info!("Successfully generated Kick OAuth Token automatically!");
+                            oauth_token = token;
+                        }
+                        Err(e) => {
+                            error!(
+                                "Failed to generate OAuth token: {}. Continuing in read-only mode.",
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+
+            save_adapter_config(&channel_name, &client_id, &client_secret, &oauth_token);
+        } else if oauth_token.is_empty() && !client_id.is_empty() && !client_secret.is_empty() {
+            if let Ok(token) =
+                fetch_app_access_token(&http_client, &client_id, &client_secret).await
+            {
+                oauth_token = token;
+            }
+        }
+        // Publish the latest token so the outbound worker uses it for platform sends.
+        *shared_token.lock().await = oauth_token.clone();
+
+        info!(
+            "Resolving Kick channel '{}' to chatroom ID...",
+            channel_name
+        );
+        // Bounded resolution: on failure the operator explicitly picks how to
+        // proceed (t/i/r/e). The loop NEVER breaks with chatroom_id 0 — the Pusher
+        // subscribe would silently target `chatrooms.0.v2` and idle forever. Any
+        // unresolvable outcome logs a clear error and retries with capped backoff.
+        let mut setup_log = String::new();
+        let mut resolve_backoff = adapter_config.chatroom_resolve_base_secs;
+        let (chatroom_id, channel_id) = loop {
+            match fetch_chatroom_id(&http_client, &channel_name).await {
+                Ok((id, cid)) if id > 0 => {
+                    info!(
+                        "Successfully resolved chatroom ID: {} (channel ID: {})",
+                        id, cid
+                    );
+                    break (id, cid);
+                }
+                Ok(_) => {
+                    error!(
+                    "Kick returned a zero/bogus chatroom ID for channel '{}' — treating as unresolved.",
+                    channel_name
+                );
+                }
+                Err(e) => {
+                    error!("Failed to resolve Kick chatroom ID: {}", e);
+                }
+            }
+
+            // Resolution failed for this channel name — ask the operator what to
+            // do (t/i/r/e), or fall back to a backoff retry below.
+            let subject = format!("Channel '{}' could not be resolved on Kick.", channel_name);
+            let mut replacement: Option<String> = None;
+            match prompt_tie_choice(
                 &write_ws_cockatiel,
                 &mut prompt_rx,
                 &auth_token,
                 &module_name,
                 &instance_uuid,
-                "Kick Client Secret",
-                "Enter the Client Secret for the Kick application above.",
-                "Client Secret",
-                PromptKind::Credential,
+                &subject,
                 adapter_config.prompt_timeout_secs,
             )
-            .await;
-            if let Some(val) = input {
-                client_secret = val.trim().to_string();
-            }
-
-            if !client_secret.is_empty() {
-                info!("Requesting automated OAuth token from Kick API...");
-                match fetch_app_access_token(&http_client, &client_id, &client_secret).await {
-                    Ok(token) => {
-                        info!("Successfully generated Kick OAuth Token automatically!");
-                        oauth_token = token;
-                    }
-                    Err(e) => {
-                        error!(
-                            "Failed to generate OAuth token: {}. Continuing in read-only mode.",
-                            e
-                        );
-                    }
+            .await
+            {
+                Some(TieChoice::Retry) => {
+                    // Re-resolve the same name (the failure may be transient).
+                    continue;
+                }
+                Some(TieChoice::Ignore) => {
+                    setup_log.push_str(&format!(
+                        "channel '{}' invalid — ignored (retrying resolution)\n",
+                        channel_name
+                    ));
+                }
+                Some(TieChoice::Remove) => {
+                    setup_log.push_str(&format!("channel '{}' invalid — removed\n", channel_name));
+                    replacement = prompt_for_input(
+                        &write_ws_cockatiel,
+                        &mut prompt_rx,
+                        &auth_token,
+                        &module_name,
+                        &instance_uuid,
+                        "Kick Channel Name",
+                        "Enter a new Kick Channel Name / Username (e.g. vulbyte).",
+                        "Kick Channel Name",
+                        PromptKind::String,
+                        adapter_config.prompt_timeout_secs,
+                    )
+                    .await;
+                }
+                Some(TieChoice::Edit) => {
+                    replacement = prompt_for_input(
+                        &write_ws_cockatiel,
+                        &mut prompt_rx,
+                        &auth_token,
+                        &module_name,
+                        &instance_uuid,
+                        "Edit Kick Channel Name",
+                        "Enter the correct Kick Channel Name / Username (e.g. vulbyte).",
+                        "Kick Channel Name",
+                        PromptKind::String,
+                        adapter_config.prompt_timeout_secs,
+                    )
+                    .await;
+                }
+                None => {
+                    setup_log.push_str(&format!(
+                        "channel '{}' invalid — skipped (cancelled)\n",
+                        channel_name
+                    ));
                 }
             }
-        }
 
-        save_adapter_config(&channel_name, &client_id, &client_secret, &oauth_token);
-    } else if oauth_token.is_empty() && !client_id.is_empty() && !client_secret.is_empty() {
-        if let Ok(token) = fetch_app_access_token(&http_client, &client_id, &client_secret).await {
-            oauth_token = token;
-        }
-    }
-    // Publish the latest token so the outbound worker uses it for platform sends.
-    *shared_token.lock().await = oauth_token.clone();
+            if let Some(t) = replacement {
+                let t = t.trim().to_string();
+                if !t.is_empty() {
+                    channel_name = t;
+                    resolve_backoff = adapter_config.chatroom_resolve_base_secs;
+                    continue;
+                }
+            }
 
-    info!(
-        "Resolving Kick channel '{}' to chatroom ID...",
-        channel_name
-    );
-    // Bounded resolution: on failure the operator explicitly picks how to
-    // proceed (t/i/r/e). The loop NEVER breaks with chatroom_id 0 — the Pusher
-    // subscribe would silently target `chatrooms.0.v2` and idle forever. Any
-    // unresolvable outcome logs a clear error and retries with capped backoff.
-    let mut setup_log = String::new();
-    let mut resolve_backoff = adapter_config.chatroom_resolve_base_secs;
-    let (chatroom_id, channel_id) = loop {
-        match fetch_chatroom_id(&http_client, &channel_name).await {
-            Ok((id, cid)) if id > 0 => {
-                info!(
-                    "Successfully resolved chatroom ID: {} (channel ID: {})",
-                    id, cid
-                );
-                break (id, cid);
-            }
-            Ok(_) => {
-                error!(
-                    "Kick returned a zero/bogus chatroom ID for channel '{}' — treating as unresolved.",
-                    channel_name
-                );
-            }
-            Err(e) => {
-                error!("Failed to resolve Kick chatroom ID: {}", e);
-            }
-        }
-
-        // Resolution failed for this channel name — ask the operator what to
-        // do (t/i/r/e), or fall back to a backoff retry below.
-        let subject = format!("Channel '{}' could not be resolved on Kick.", channel_name);
-        let mut replacement: Option<String> = None;
-        match prompt_tie_choice(
-            &write_ws_cockatiel,
-            &mut prompt_rx,
-            &auth_token,
-            &module_name,
-            &instance_uuid,
-            &subject,
-            adapter_config.prompt_timeout_secs,
-        )
-        .await
-        {
-            Some(TieChoice::Retry) => {
-                // Re-resolve the same name (the failure may be transient).
-                continue;
-            }
-            Some(TieChoice::Ignore) => {
-                setup_log.push_str(&format!(
-                    "channel '{}' invalid — ignored (retrying resolution)\n",
-                    channel_name
-                ));
-            }
-            Some(TieChoice::Remove) => {
-                setup_log.push_str(&format!(
-                    "channel '{}' invalid — removed\n",
-                    channel_name
-                ));
-                replacement = prompt_for_input(
-                    &write_ws_cockatiel,
-                    &mut prompt_rx,
-                    &auth_token,
-                    &module_name,
-                    &instance_uuid,
-                    "Kick Channel Name",
-                    "Enter a new Kick Channel Name / Username (e.g. vulbyte).",
-                    "Kick Channel Name",
-                    PromptKind::String,
-                    adapter_config.prompt_timeout_secs,
-                )
-                .await;
-            }
-            Some(TieChoice::Edit) => {
-                replacement = prompt_for_input(
-                    &write_ws_cockatiel,
-                    &mut prompt_rx,
-                    &auth_token,
-                    &module_name,
-                    &instance_uuid,
-                    "Edit Kick Channel Name",
-                    "Enter the correct Kick Channel Name / Username (e.g. vulbyte).",
-                    "Kick Channel Name",
-                    PromptKind::String,
-                    adapter_config.prompt_timeout_secs,
-                )
-                .await;
-            }
-            None => {
-                setup_log.push_str(&format!(
-                    "channel '{}' invalid — skipped (cancelled)\n",
-                    channel_name
-                ));
-            }
-        }
-
-        if let Some(t) = replacement {
-            let t = t.trim().to_string();
-            if !t.is_empty() {
-                channel_name = t;
-                resolve_backoff = adapter_config.chatroom_resolve_base_secs;
-                continue;
-            }
-        }
-
-        // Never proceed with chatroom_id 0. Log a clear error and retry the
-        // resolution with capped backoff (the module self-heals when Kick's
-        // API recovers instead of silently subscribing to chatroom 0).
-        error!(
+            // Never proceed with chatroom_id 0. Log a clear error and retry the
+            // resolution with capped backoff (the module self-heals when Kick's
+            // API recovers instead of silently subscribing to chatroom 0).
+            error!(
             "Kick channel '{}' could not be resolved — NOT subscribing to chatroom 0. Retrying resolution in {}s.",
             channel_name, resolve_backoff
         );
-        setup_log.push_str(&format!(
-            "channel '{}' unresolved — retrying resolution in {}s\n",
-            channel_name, resolve_backoff
-        ));
-        tokio::time::sleep(Duration::from_secs(resolve_backoff as u64)).await;
-        resolve_backoff = (resolve_backoff * 2).min(adapter_config.chatroom_resolve_max_secs);
-    };
-
-    // Stream-live monitor: polls Kick's channel API and emits a `[stream-start]`
-    // event (broadcast to the TUI + persisted to the timeline) the moment the
-    // configured channel goes live. Only runs when a usable channel and real
-    // credentials exist.
-    if !channel_name.is_empty() && (!client_secret.is_empty() || !oauth_token.is_empty()) {
-        spawn_stream_monitor(
-            http_client.clone(),
-            channel_name.clone(),
-            adapter_config.stream_poll_interval_secs,
-            write_ws_cockatiel.clone(),
-            identity.clone(),
-        );
-
-        // Stream manager: apply the operator's title to the Kick channel. Kick
-        // has no schedule/thumbnail API, so only the title is applied.
-        tokio::spawn(kick_stream_control_task(
-            shared_token.clone(),
-            adapter_config.stream_poll_interval_secs,
-            http_client.clone(),
-            write_ws_cockatiel.clone(),
-            identity.clone(),
-            schedule_rx,
-        ));
-    }
-
-    // Surface the setup summary to the operator (the accumulated log).
-    if !setup_log.trim().is_empty() {
-        let log = ContainerForEngine {
-            version: 2,
-            auth_token: auth_token.clone(),
-            module_name: module_name.clone(),
-            module_instance_uuid7: instance_uuid.clone(),
-            payload: Some(EnginePayload::Log(cockatiel_client::proto::Log {
-                log: format!("[kick-adapter] setup:\n{}", setup_log.trim_end()),
-                blob: vec![],
-            })),
+            setup_log.push_str(&format!(
+                "channel '{}' unresolved — retrying resolution in {}s\n",
+                channel_name, resolve_backoff
+            ));
+            tokio::time::sleep(Duration::from_secs(resolve_backoff as u64)).await;
+            resolve_backoff = (resolve_backoff * 2).min(adapter_config.chatroom_resolve_max_secs);
         };
-        let mut lbuf = Vec::new();
-        if log.encode(&mut lbuf).is_ok() {
-            let _ = write_ws_cockatiel
-                .lock()
-                .await
-                .send(WsMessage::Binary(lbuf))
-                .await;
-        }
-    }
 
-    // Consecutive connect/read failures, for exponential reconnect backoff.
-    let mut consecutive_failures: u32 = 0;
-    let realtime_base_url = adapter_config.realtime_base_url.clone();
-    let realtime_ping_secs = adapter_config.pusher_ping_interval_secs as u64;
-
-    // Realtime read loop (Centrifugo). Each iteration negotiates a fresh
-    // client id / WS URL / token, accepts the chatroom, subscribes, and reads
-    // until the socket drops; failures feed the exponential backoff below.
-    loop {
-        if let Err(err) = run_centrifugo_session(
-            &http_client,
-            &realtime_base_url,
-            &channel_name,
-            channel_id,
-            chatroom_id,
-            realtime_ping_secs,
-            &write_ws_cockatiel,
-            &identity,
-            &mut consecutive_failures,
-        )
-        .await
-        {
-            error!("Kick realtime session ended: {}", err);
-        }
-
-        consecutive_failures = consecutive_failures.saturating_add(1);
-        // Exponential backoff so a persistent rejection (e.g. Kick changing its
-        // realtime config) does not hammer the endpoint every few seconds.
-        let backoff_secs = (adapter_config.pusher_reconnect_delay_secs as u64)
-            .saturating_mul(1u64 << consecutive_failures.saturating_sub(1).min(6))
-            .min(60);
-        if consecutive_failures > 1 {
-            warn!(
-                "Kick realtime reconnect attempt {} — backing off {}s.",
-                consecutive_failures, backoff_secs
+        // Kick Kicks/subs arrive only via webhooks: start the listener (and the
+        // best-effort event subscription) now that the engine connection, identity
+        // and resolved channel name are all available. Chat keeps using Centrifugo.
+        if adapter_config.webhook_enabled {
+            let mut webhook_cfg = adapter_config.clone();
+            webhook_cfg.channel_name = Some(channel_name.clone());
+            spawn_webhook_tasks(
+                Arc::new(webhook_cfg),
+                http_client.clone(),
+                write_ws_cockatiel.clone(),
+                identity.clone(),
             );
         }
-        tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
-    }
+
+        // Stream-live monitor: polls Kick's channel API and emits a `[stream-start]`
+        // event (broadcast to the TUI + persisted to the timeline) the moment the
+        // configured channel goes live. Only runs when a usable channel and real
+        // credentials exist.
+        if !channel_name.is_empty() && (!client_secret.is_empty() || !oauth_token.is_empty()) {
+            spawn_stream_monitor(
+                http_client.clone(),
+                channel_name.clone(),
+                adapter_config.stream_poll_interval_secs,
+                write_ws_cockatiel.clone(),
+                identity.clone(),
+            );
+
+            // Stream manager: apply the operator's title to the Kick channel. Kick
+            // has no schedule/thumbnail API, so only the title is applied.
+            tokio::spawn(kick_stream_control_task(
+                shared_token.clone(),
+                adapter_config.stream_poll_interval_secs,
+                http_client.clone(),
+                write_ws_cockatiel.clone(),
+                identity.clone(),
+                schedule_rx,
+            ));
+        }
+
+        // Surface the setup summary to the operator (the accumulated log).
+        if !setup_log.trim().is_empty() {
+            let log = ContainerForEngine {
+                version: 3,
+                auth_token: auth_token.clone(),
+                module_name: module_name.clone(),
+                module_instance_uuid7: instance_uuid.clone(),
+                payload: Some(EnginePayload::Log(cockatiel_client::proto::Log {
+                    log: format!("[kick-adapter] setup:\n{}", setup_log.trim_end()),
+                    blob: vec![],
+                })),
+            };
+            let mut lbuf = Vec::new();
+            if log.encode(&mut lbuf).is_ok() {
+                let _ = write_ws_cockatiel
+                    .lock()
+                    .await
+                    .send(WsMessage::Binary(lbuf))
+                    .await;
+            }
+        }
+
+        // Consecutive connect/read failures, for exponential reconnect backoff.
+        let mut consecutive_failures: u32 = 0;
+        let realtime_base_url = adapter_config.realtime_base_url.clone();
+        let realtime_ping_secs = adapter_config.pusher_ping_interval_secs as u64;
+
+        // Realtime read loop (Centrifugo). Each iteration negotiates a fresh
+        // client id / WS URL / token, accepts the chatroom, subscribes, and reads
+        // until the socket drops; failures feed the exponential backoff below.
+        loop {
+            if let Err(err) = run_centrifugo_session(
+                &http_client,
+                &realtime_base_url,
+                &channel_name,
+                channel_id,
+                chatroom_id,
+                realtime_ping_secs,
+                &write_ws_cockatiel,
+                &identity,
+                &mut consecutive_failures,
+            )
+            .await
+            {
+                error!("Kick realtime session ended: {}", err);
+            }
+
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            // Exponential backoff so a persistent rejection (e.g. Kick changing its
+            // realtime config) does not hammer the endpoint every few seconds.
+            let backoff_secs = (adapter_config.pusher_reconnect_delay_secs as u64)
+                .saturating_mul(1u64 << consecutive_failures.saturating_sub(1).min(6))
+                .min(60);
+            if consecutive_failures > 1 {
+                warn!(
+                    "Kick realtime reconnect attempt {} — backing off {}s.",
+                    consecutive_failures, backoff_secs
+                );
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+        }
     }
 }
 
@@ -1991,7 +2839,8 @@ mod tests {
 
     #[test]
     fn timeout_parses_duration_and_reason() {
-        let (qid, p) = build_mod_query("timeout", "!timeout @user 600 spamming", "mod", 300).unwrap();
+        let (qid, p) =
+            build_mod_query("timeout", "!timeout @user 600 spamming", "mod", 300).unwrap();
         assert_eq!(qid, "mod_timeout");
         assert_eq!(p["duration_secs"], 600);
         assert_eq!(p["reason"], "spamming");
@@ -2044,13 +2893,19 @@ mod tests {
         assert!(err.contains("no Kick token"), "got: {err}");
 
         // A schedule with no title → Kick has no schedule API; reported, not sent.
-        let msg = apply_kick_stream_control(&client, "tok", &json!({ "scheduled_start_ms": 1_700_000_000_000i64 }))
-            .await
-            .unwrap();
+        let msg = apply_kick_stream_control(
+            &client,
+            "tok",
+            &json!({ "scheduled_start_ms": 1_700_000_000_000i64 }),
+        )
+        .await
+        .unwrap();
         assert!(msg.contains("title only"), "got: {msg}");
 
         // Nothing set → nothing to apply.
-        let msg = apply_kick_stream_control(&client, "tok", &json!({})).await.unwrap();
+        let msg = apply_kick_stream_control(&client, "tok", &json!({}))
+            .await
+            .unwrap();
         assert_eq!(msg, "nothing to apply");
     }
 
@@ -2092,7 +2947,11 @@ mod tests {
         ensure_env_file_at(&path);
         let created = std::fs::read_to_string(&path).unwrap();
         for key in ENV_KEYS {
-            assert!(created.lines().any(|l| l == format!("{}=", key)), "{} missing", key);
+            assert!(
+                created.lines().any(|l| l == format!("{}=", key)),
+                "{} missing",
+                key
+            );
         }
         #[cfg(unix)]
         {
@@ -2106,9 +2965,16 @@ mod tests {
         std::fs::write(&path, format!("{}{}\nSOME_OTHER=keep\n", first, "abc")).unwrap();
         ensure_env_file_at(&path);
         let merged = std::fs::read_to_string(&path).unwrap();
-        assert!(merged.contains(&format!("{}{}", first, "abc")), "existing value overwritten");
+        assert!(
+            merged.contains(&format!("{}{}", first, "abc")),
+            "existing value overwritten"
+        );
         assert!(merged.contains("SOME_OTHER=keep"), "unrelated key dropped");
-        assert_eq!(merged.matches(&first).count(), 1, "existing key line duplicated");
+        assert_eq!(
+            merged.matches(&first).count(),
+            1,
+            "existing key line duplicated"
+        );
         for key in ENV_KEYS {
             assert!(
                 merged.lines().any(|l| l.starts_with(&format!("{}=", key))),
@@ -2125,7 +2991,9 @@ mod tests {
         let body = realtime_client_body("abc");
         assert_eq!(body["client"]["id"], "abc");
         assert_eq!(body["client"]["type"], "web");
-        let providers = body["capabilities"]["accepted_providers"].as_array().unwrap();
+        let providers = body["capabilities"]["accepted_providers"]
+            .as_array()
+            .unwrap();
         assert!(providers.iter().any(|p| p["provider"] == "centrifugo"));
         assert!(providers.iter().any(|p| p["provider"] == "pusher"));
     }
@@ -2181,7 +3049,10 @@ mod tests {
     #[test]
     fn default_realtime_base_url_is_kick_web() {
         assert_eq!(default_realtime_base_url(), "https://web.kick.com");
-        assert_eq!(KickAdapterConfig::default().realtime_base_url, "https://web.kick.com");
+        assert_eq!(
+            KickAdapterConfig::default().realtime_base_url,
+            "https://web.kick.com"
+        );
     }
 
     /// The exact Centrifugo push shape captured live from Kick (2026-10-22):
@@ -2204,5 +3075,275 @@ mod tests {
         let (sender, content, _) = extract_chat_from_push(push).unwrap();
         assert_eq!(sender, "Wubbers");
         assert_eq!(content, "oh man he was at the light");
+    }
+
+    fn webhook_test_config() -> KickAdapterConfig {
+        KickAdapterConfig {
+            channel_name: Some("fallback-channel".to_string()),
+            ..KickAdapterConfig::default()
+        }
+    }
+
+    #[test]
+    fn kicks_gifted_converts_amount_and_uses_channel_slug() {
+        let body = json!({
+            "broadcaster": {"username": "streamer", "channel_slug": "streamer-slug"},
+            "sender": {"username": "alice"},
+            "gift": {
+                "amount": 500,
+                "name": "100",
+                "type": "kick",
+                "tier": "1",
+                "message": "great stream",
+                "pinned_time_seconds": 600
+            },
+            "created_at": "2026-10-26T00:00:00Z"
+        });
+        let event = parse_kick_event(
+            "kicks.gifted",
+            body.to_string().as_bytes(),
+            &webhook_test_config(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.user, "alice");
+        assert_eq!(event.channel_id, "streamer-slug");
+        assert_eq!(event.kind, "kick");
+        assert_eq!(event.amount_micros, 500 * 10_900);
+        assert_eq!(event.display, "500 Kicks");
+        assert_eq!(event.message, "great stream");
+        assert_eq!(event.raw_message, "500 Kicks");
+    }
+
+    #[test]
+    fn kicks_gifted_empty_sender_is_anonymous() {
+        let body = json!({
+            "broadcaster": {"channel_slug": "streamer"},
+            "sender": {"username": ""},
+            "gift": {"amount": 100, "message": ""}
+        });
+        let event = parse_kick_event(
+            "kicks.gifted",
+            body.to_string().as_bytes(),
+            &webhook_test_config(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.user, "Anonymous");
+    }
+
+    #[test]
+    fn subscription_uses_duration_months() {
+        let body = json!({
+            "broadcaster": {"username": "streamer", "channel_slug": "slug"},
+            "subscriber": {"username": "bob"},
+            "duration": 3,
+            "created_at": "2026-10-26T00:00:00Z"
+        });
+        let event = parse_kick_event(
+            "channel.subscription.new",
+            body.to_string().as_bytes(),
+            &webhook_test_config(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.user, "bob");
+        assert_eq!(event.kind, "sub");
+        assert_eq!(event.amount_micros, 3 * 4_990_000);
+        assert_eq!(event.display, "Kick sub (3 months)");
+        assert_eq!(event.channel_id, "slug");
+    }
+
+    #[test]
+    fn subscription_renewal_zero_duration_is_one_month() {
+        let body = json!({
+            "broadcaster": {"channel_slug": "slug"},
+            "subscriber": {"username": "bob"},
+            "duration": 0
+        });
+        let event = parse_kick_event(
+            "channel.subscription.renewal",
+            body.to_string().as_bytes(),
+            &webhook_test_config(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.amount_micros, 4_990_000);
+        assert_eq!(event.display, "Kick sub (1 months)");
+    }
+
+    #[test]
+    fn subscription_gifts_counts_giftees() {
+        let body = json!({
+            "broadcaster": {"channel_slug": "slug"},
+            "gifter": {"username": "carol"},
+            "giftees": [{"username": "a"}, {"username": "b"}],
+            "created_at": "2026-10-26T00:00:00Z"
+        });
+        let event = parse_kick_event(
+            "channel.subscription.gifts",
+            body.to_string().as_bytes(),
+            &webhook_test_config(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.user, "carol");
+        assert_eq!(event.kind, "gift");
+        assert_eq!(event.amount_micros, 2 * 4_990_000);
+        assert_eq!(event.display, "2 gifted sub(s)");
+        assert_eq!(event.channel_id, "slug");
+    }
+
+    #[test]
+    fn empty_giftees_counts_as_one_and_falls_back_channel() {
+        let body = json!({
+            "broadcaster": {"channel_slug": ""},
+            "gifter": {"username": "carol"},
+            "giftees": []
+        });
+        let event = parse_kick_event(
+            "channel.subscription.gifts",
+            body.to_string().as_bytes(),
+            &webhook_test_config(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.amount_micros, 4_990_000);
+        assert_eq!(event.display, "1 gifted sub(s)");
+        assert_eq!(event.channel_id, "fallback-channel");
+    }
+
+    #[test]
+    fn unknown_event_is_ignored() {
+        let result = parse_kick_event(
+            "channel.followed",
+            br#"{"foo":"bar"}"#,
+            &webhook_test_config(),
+        )
+        .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn donation_json_matches_engine_contract() {
+        let event = DonationEvent {
+            user: "alice".to_string(),
+            channel_id: "slug".to_string(),
+            kind: "kick".to_string(),
+            amount_micros: 5_450_000,
+            display: "500 Kicks".to_string(),
+            message: "hi".to_string(),
+            raw_message: "500 Kicks".to_string(),
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&donation_json_bytes(&event)).unwrap();
+        assert_eq!(value["donation"]["kind"], "kick");
+        assert_eq!(value["donation"]["amount_micros"], 5_450_000);
+        assert_eq!(value["donation"]["currency"], "USD");
+        assert_eq!(value["donation"]["display"], "500 Kicks");
+        assert_eq!(value["donation"]["message"], "hi");
+    }
+
+    #[test]
+    fn http_parser_accepts_post_with_headers_and_body() {
+        let raw = b"POST /kick/webhook HTTP/1.1\r\n\
+                    Host: localhost\r\n\
+                    Kick-Event-Message-Id: 01J\r\n\
+                    Content-Length: 5\r\n\
+                    \r\nhello";
+        let request = match parse_http_request(raw, 1024).unwrap() {
+            HttpParseOutcome::Complete(request) => request,
+            HttpParseOutcome::Incomplete => panic!("request should be complete"),
+        };
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/kick/webhook");
+        assert_eq!(
+            request.headers.get("kick-event-message-id"),
+            Some(&"01J".to_string())
+        );
+        assert_eq!(request.body, b"hello");
+    }
+
+    #[test]
+    fn http_parser_waits_for_full_body() {
+        let raw = b"POST /kick/webhook HTTP/1.1\r\nContent-Length: 5\r\n\r\nhel";
+        assert_eq!(
+            parse_http_request(raw, 1024).unwrap(),
+            HttpParseOutcome::Incomplete
+        );
+    }
+
+    #[test]
+    fn http_parser_rejects_oversized_and_malformed_requests() {
+        let oversized = b"POST /kick/webhook HTTP/1.1\r\nContent-Length: 200\r\n\r\n";
+        assert_eq!(
+            parse_http_request(oversized, 100),
+            Err(HttpParseError::PayloadTooLarge)
+        );
+        assert_eq!(
+            parse_http_request(b"not a request\r\n\r\n", 100),
+            Err(HttpParseError::BadRequest)
+        );
+    }
+
+    #[test]
+    fn signature_verification_accepts_valid_and_rejects_tampered() {
+        use base64::Engine as _;
+        use rand::rngs::OsRng;
+        use rsa::RsaPrivateKey;
+
+        let mut rng = OsRng;
+        let private = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let public = RsaPublicKey::from(&private);
+        let message_id = "01JABCDEF";
+        let timestamp = "2026-10-26T00:00:00Z";
+        let body = br#"{"gift":{"amount":500}}"#;
+
+        let mut signed = Vec::new();
+        signed.extend_from_slice(message_id.as_bytes());
+        signed.push(b'.');
+        signed.extend_from_slice(timestamp.as_bytes());
+        signed.push(b'.');
+        signed.extend_from_slice(body);
+        let digest = Sha256::digest(&signed);
+        let signature = private
+            .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
+            .unwrap();
+
+        assert!(verify_signature_with_key(
+            &public, message_id, timestamp, body, &signature
+        ));
+        assert!(!verify_signature_with_key(
+            &public,
+            message_id,
+            timestamp,
+            br#"{"gift":{"amount":501}}"#,
+            &signature
+        ));
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&signature);
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .is_ok());
+        // Malformed base64 cannot form a signature.
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode("not-valid-!!!")
+            .is_err());
+    }
+
+    #[test]
+    fn idempotency_dedupes_and_stays_bounded() {
+        let mut cache = IdempotencyCache::new(2);
+        assert!(!cache.contains("a"));
+        cache.insert("a");
+        assert!(cache.contains("a"));
+        cache.insert("b");
+        cache.insert("c");
+        assert_eq!(cache.order.len(), 2);
+        assert_eq!(cache.seen.len(), 2);
+        // "a" was evicted, so it is new again after enough unique ids.
+        assert!(!cache.contains("a"));
+        cache.insert("a");
+        assert_eq!(cache.order.len(), 2);
     }
 }
