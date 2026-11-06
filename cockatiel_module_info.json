@@ -33,34 +33,34 @@
     {
       "env": "",
       "key": "channel_name",
-      "label": "Channel",
+      "label": "Your Kick channel name",
       "list": false,
       "sensitive": false
     },
     {
       "env": "KICK_CLIENT_ID",
       "key": "client_id",
-      "label": "Client ID (kick.com/settings/developer)",
+      "label": "Kick app code (copy it from the setup page)",
       "list": false,
       "sensitive": true
     },
     {
       "env": "KICK_CLIENT_SECRET",
       "key": "client_secret",
-      "label": "Client Secret",
+      "label": "Kick app password",
       "list": false,
       "sensitive": true
     },
     {
       "env": "KICK_OAUTH_TOKEN",
       "key": "oauth_token",
-      "label": "OAuth Token (auto-acquired)",
+      "label": "Kick sign-in (automatic)",
       "list": false,
       "optional": true,
       "sensitive": true
     }
   ],
-  "description": "a module to interface with kick.com",
+  "description": "Connects Cockatiel to your Kick chat. Watching chat is free; replying and moderation need a free Kick app.",
   "launch_command": "cargo",
   "min_rank": 0,
   "name": "kick-adapter",

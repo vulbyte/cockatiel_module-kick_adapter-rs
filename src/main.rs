@@ -12,8 +12,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -436,20 +436,23 @@ enum TieChoice {
     Remove,
     /// Prompt for a replacement value, save it, and re-test.
     Edit,
+    /// Stop asking and leave the channel as-is for now.
+    Stop,
 }
 
 fn parse_tie_choice(answer: &str) -> Option<TieChoice> {
     match answer.trim().to_ascii_lowercase().as_str() {
-        "t" | "try" | "retry" | "try again" => Some(TieChoice::Retry),
-        "i" | "ignore" => Some(TieChoice::Ignore),
-        "r" | "remove" => Some(TieChoice::Remove),
+        "1" | "t" | "try" | "retry" | "try again" => Some(TieChoice::Retry),
+        "2" | "i" | "ignore" => Some(TieChoice::Ignore),
+        "3" | "r" | "remove" => Some(TieChoice::Remove),
+        "4" => Some(TieChoice::Stop),
         "e" | "edit" => Some(TieChoice::Edit),
         _ => None,
     }
 }
 
 fn tie_choices_help() -> String {
-    "Enter one of: (t)ry again, (i)gnore, (r)emove, (e)dit".to_string()
+    "Choose one:\n  1. Try again\n  2. Keep watching and check later\n  3. Change channel\n  4. Stop asking for now".to_string()
 }
 
 /// Ask the operator how to handle an invalid entry: (t)ry / (i)gnore /
@@ -463,6 +466,7 @@ async fn prompt_tie_choice(
     subject: &str,
     prompt_timeout_secs: u32,
 ) -> Option<TieChoice> {
+    let mut notice = String::new();
     loop {
         let answer = prompt_for_input(
             write_ws,
@@ -470,9 +474,9 @@ async fn prompt_tie_choice(
             auth_token,
             module_name,
             instance_uuid,
-            "Invalid Kick Entry",
-            &format!("{}\n\n{}", subject, tie_choices_help()),
-            "t / i / r / e",
+            "What should Cockatiel do?",
+            &format!("{}\n\n{}{}", subject, notice, tie_choices_help()),
+            "Choice (1-4)",
             PromptKind::String,
             prompt_timeout_secs,
         )
@@ -480,7 +484,11 @@ async fn prompt_tie_choice(
         match answer.as_deref().and_then(parse_tie_choice) {
             Some(c) => return Some(c),
             None if answer.is_some() => {
-                warn!("Unrecognized choice — expected t / i / r / e.");
+                notice = format!(
+                    "\"{}\" is not a choice. Please enter 1, 2, 3 or 4.\n\n",
+                    answer.unwrap_or_default().trim()
+                );
+                warn!("Unrecognized choice — expected 1-4 (or the old t/i/r/e keys).");
             }
             None => return None, // cancelled
         }
@@ -494,6 +502,7 @@ async fn prompt_tie_choice(
 /// for the answer — holding it across the wait would block the read loop's
 /// AuthVerify reply and make the module look unresponsive to the engine's
 /// liveness probe (which severs it).
+#[allow(clippy::too_many_arguments)]
 async fn prompt_for_input(
     write_ws: &tokio::sync::Mutex<WsWriteHalf>,
     prompt_rx: &mut mpsc::UnboundedReceiver<PromptResponse>,
@@ -502,6 +511,40 @@ async fn prompt_for_input(
     instance_uuid: &str,
     title: &str,
     details: &str,
+    input_label: &str,
+    kind: PromptKind,
+    timeout: u32,
+) -> Option<String> {
+    prompt_for_input_with_meta(
+        write_ws,
+        prompt_rx,
+        auth_token,
+        module_name,
+        instance_uuid,
+        title,
+        details,
+        "",
+        "",
+        input_label,
+        kind,
+        timeout,
+    )
+    .await
+}
+
+/// Like [`prompt_for_input`] but also carries a help page (`link`) and a short
+/// `instructions` block so the setup copy can stay plain-language.
+#[allow(clippy::too_many_arguments)]
+async fn prompt_for_input_with_meta(
+    write_ws: &tokio::sync::Mutex<WsWriteHalf>,
+    prompt_rx: &mut mpsc::UnboundedReceiver<PromptResponse>,
+    auth_token: &str,
+    module_name: &str,
+    instance_uuid: &str,
+    title: &str,
+    details: &str,
+    instructions: &str,
+    link: &str,
     input_label: &str,
     kind: PromptKind,
     timeout: u32,
@@ -521,8 +564,8 @@ async fn prompt_for_input(
         timeout,
         origin: module_name.to_string(),
         origin_uuid7: String::new(),
-        instructions: String::new(),
-        link: String::new(),
+        instructions: instructions.to_string(),
+        link: link.to_string(),
         input_label: input_label.to_string(),
         prompt_type: prompt_type as i32,
     };
@@ -549,7 +592,13 @@ async fn prompt_for_input(
         match tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv()).await {
             Ok(Some(resp)) if resp.prompt_id_uuid7 == prompt_id => {
                 return if resp.accepted {
+                    // Boolean prompts carry the answer in `accepted`, not
+                    // `reason`; normalise it so callers can simply test `Some`.
+                    if kind == PromptKind::Boolean && resp.reason.trim().is_empty() {
+                        Some("true".to_string())
+                    } else {
                     Some(resp.reason)
+                    }
                 } else {
                     None
                 };
@@ -1454,7 +1503,10 @@ async fn subscribe_kick_events(client: &reqwest::Client) -> Result<(), String> {
             }
         }
         Ok(response) => {
-            warn!("Kick event subscription list returned {}", response.status());
+            warn!(
+                "Kick event subscription list returned {}",
+                response.status()
+            );
         }
         Err(e) => warn!("Kick event subscription list failed: {e}"),
     }
@@ -2483,24 +2535,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &auth_token,
                             &module_name,
                             &instance_uuid,
-                            "Use Saved Kick Configuration?",
+                            "Use your saved Kick setup?",
                             &format!(
-                                "A saved configuration was found for channel '{}'.\n\n\
-                         Use this configuration?",
+                                "Cockatiel found a saved Kick setup for {}.\n\n\
+                                 Press Enter to use it, or Esc to set it up again.",
                                 saved_name
                             ),
-                            // Empty input_label + boolean kind → true y/n prompt (y accepts, n/Esc
-                            // cancels). The caller treats Some(..) as "yes".
                             "",
                             PromptKind::Boolean,
                             120,
                         )
                         .await;
 
-                        if let Some(choice) = confirm {
-                            if choice.trim().eq_ignore_ascii_case("y")
-                                || choice.trim().eq_ignore_ascii_case("yes")
-                            {
+                        if confirm.is_some() {
                                 channel_name = saved_name;
                                 client_id = saved.client_id.unwrap_or_default();
                                 client_secret = saved.client_secret.unwrap_or_default();
@@ -2510,7 +2557,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-        }
 
         if channel_name.is_empty() {
             let input = prompt_for_input(
@@ -2519,9 +2565,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &auth_token,
                 &module_name,
                 &instance_uuid,
-                "Kick Live Chat Configuration Required",
-                "Enter your Kick Channel Name / Username (e.g. vulbyte).",
-                "Kick Channel Name",
+                "Connect Cockatiel to your Kick channel",
+                "Enter your Kick channel name.\n\n\
+                 Where to find it:\n\
+                 1. Open your Kick channel page in your browser.\n\
+                 2. Look at the address bar: it looks like kick.com/your-name.\n\
+                 3. Copy the part after kick.com/ and paste it here.\n\
+                 4. Press Enter.\n\n\
+                 Press Esc to skip for now.",
+                "Your Kick channel name",
                 PromptKind::String,
                 adapter_config.prompt_timeout_secs,
             )
@@ -2530,25 +2582,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 channel_name = val.trim().to_string();
             }
 
-            let input = prompt_for_input(
+            let input = prompt_for_input_with_meta(
                 &write_ws_cockatiel,
                 &mut prompt_rx,
                 &auth_token,
                 &module_name,
                 &instance_uuid,
-                "Kick Application Setup",
-                "Kick Application Setup (Required for bot replies/moderation):\n\n\
-             1. Go to: https://kick.com/settings/developer\n\
-             2. Click 'Create new' with these exact settings:\n\
-                - Application Name:  tielbot\n\
-                - App Description:   Stream chat adapter for Cockatiel\n\
-                - Redirect URL:      http://localhost\n\
-                - Enable webhooks:   Off (Disabled)\n\
-                - Scopes Requested:  Check **ALL** permissions\n\
-             3. Copy your Client ID when prompted below.\n\n\
-             Note: If you only want read-only monitoring, press Cancel to skip\n\
-             credentials.",
-                "Client ID",
+                "Let Cockatiel reply in your Kick chat",
+                "Kick needs a small app before Cockatiel can reply or help moderate.\n\n\
+                 1. Open the Kick developer page using the link below and sign in.\n\
+                 2. Click \"Create new\".\n\
+                 3. Name it \"tielbot\" (or anything you like).\n\
+                 4. Description: \"Stream chat helper for Cockatiel\".\n\
+                 5. Return address: http://localhost\n\
+                 6. Leave the optional event notifications off.\n\
+                 7. Under permissions, turn on only what Cockatiel needs: read chat,\n\
+                    send chat messages, and moderation if you want Cockatiel to moderate.\n\
+                 8. Click Create, then copy the app code Kick shows (it calls this the Client ID) and paste it here.\n\n\
+                 Press Enter to continue, or Esc to watch chat without replying.",
+                "Opens the Kick developer page where you create the app.",
+                "https://kick.com/settings/developer",
+                "Kick app code",
                 PromptKind::String,
                 adapter_config.prompt_timeout_secs,
             )
@@ -2564,9 +2618,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &auth_token,
                     &module_name,
                     &instance_uuid,
-                    "Kick Client Secret",
-                    "Enter the Client Secret for the Kick application above.",
-                    "Client Secret",
+                    "Kick app password",
+                    "Copy the app password for the Kick app you just created and paste it here.\n\n\
+                     Press Enter to save it, or Esc to skip for now.",
+                    "Kick app password",
                     PromptKind::Credential,
                     adapter_config.prompt_timeout_secs,
                 )
@@ -2592,7 +2647,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            if !client_id.is_empty() && !client_secret.is_empty() {
             save_adapter_config(&channel_name, &client_id, &client_secret, &oauth_token);
+            } else {
+                info!("Kick app setup was skipped or cancelled — not saving blank app details.");
+            }
         } else if oauth_token.is_empty() && !client_id.is_empty() && !client_secret.is_empty() {
             if let Ok(token) =
                 fetch_app_access_token(&http_client, &client_id, &client_secret).await
@@ -2636,8 +2695,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Resolution failed for this channel name — ask the operator what to
             // do (t/i/r/e), or fall back to a backoff retry below.
             let subject = format!("Channel '{}' could not be resolved on Kick.", channel_name);
-            let mut replacement: Option<String> = None;
-            match prompt_tie_choice(
+            let replacement = match prompt_tie_choice(
                 &write_ws_cockatiel,
                 &mut prompt_rx,
                 &auth_token,
@@ -2652,50 +2710,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Re-resolve the same name (the failure may be transient).
                     continue;
                 }
-                Some(TieChoice::Ignore) => {
+                Some(TieChoice::Ignore) | Some(TieChoice::Stop) => {
                     setup_log.push_str(&format!(
-                        "channel '{}' invalid — ignored (retrying resolution)\n",
+                        "channel '{}' invalid — ignored; stopping the retry loop\n",
                         channel_name
                     ));
+                    break (0, 0);
                 }
                 Some(TieChoice::Remove) => {
                     setup_log.push_str(&format!("channel '{}' invalid — removed\n", channel_name));
-                    replacement = prompt_for_input(
+                    prompt_for_input(
                         &write_ws_cockatiel,
                         &mut prompt_rx,
                         &auth_token,
                         &module_name,
                         &instance_uuid,
-                        "Kick Channel Name",
-                        "Enter a new Kick Channel Name / Username (e.g. vulbyte).",
-                        "Kick Channel Name",
+                        "Change your Kick channel",
+                        "Enter another Kick channel name.\n\n\
+                         Press Esc to stop for now.",
+                        "Kick channel name",
                         PromptKind::String,
                         adapter_config.prompt_timeout_secs,
                     )
-                    .await;
+                    .await
                 }
                 Some(TieChoice::Edit) => {
-                    replacement = prompt_for_input(
+                    prompt_for_input(
                         &write_ws_cockatiel,
                         &mut prompt_rx,
                         &auth_token,
                         &module_name,
                         &instance_uuid,
-                        "Edit Kick Channel Name",
-                        "Enter the correct Kick Channel Name / Username (e.g. vulbyte).",
-                        "Kick Channel Name",
+                        "Correct your Kick channel",
+                        "Enter the corrected Kick channel name.\n\n\
+                         Press Esc to stop for now.",
+                        "Kick channel name",
                         PromptKind::String,
                         adapter_config.prompt_timeout_secs,
                     )
-                    .await;
+                    .await
                 }
                 None => {
                     setup_log.push_str(&format!(
-                        "channel '{}' invalid — skipped (cancelled)\n",
+                        "channel '{}' invalid — skipped (cancelled); stopping the retry loop\n",
                         channel_name
                     ));
+                    break (0, 0);
                 }
-            }
+            };
 
             if let Some(t) = replacement {
                 let t = t.trim().to_string();
@@ -2720,6 +2782,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::time::sleep(Duration::from_secs(resolve_backoff as u64)).await;
             resolve_backoff = (resolve_backoff * 2).min(adapter_config.chatroom_resolve_max_secs);
         };
+
+        if chatroom_id == 0 {
+            warn!(
+                "Kick chat is not connected — setup was cancelled or the channel was ignored. \
+                 Cockatiel will stay idle instead of asking again; restart the module to try later."
+            );
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        }
 
         // Kick Kicks/subs arrive only via webhooks: start the listener (and the
         // best-effort event subscription) now that the engine connection, identity
@@ -2853,6 +2925,10 @@ mod tests {
 
     #[test]
     fn tie_choice_parses_all_options() {
+        assert_eq!(parse_tie_choice("1"), Some(TieChoice::Retry));
+        assert_eq!(parse_tie_choice("2"), Some(TieChoice::Ignore));
+        assert_eq!(parse_tie_choice("3"), Some(TieChoice::Remove));
+        assert_eq!(parse_tie_choice("4"), Some(TieChoice::Stop));
         assert_eq!(parse_tie_choice("t"), Some(TieChoice::Retry));
         assert_eq!(parse_tie_choice("try"), Some(TieChoice::Retry));
         assert_eq!(parse_tie_choice("retry"), Some(TieChoice::Retry));
