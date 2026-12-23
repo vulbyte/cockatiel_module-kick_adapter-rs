@@ -134,6 +134,7 @@ dependencies = [
 name = "cockatiel-client"
 version = "3.0.0"
 dependencies = [
+ "base64 0.21.7",
  "cockatiel-proto",
  "futures-util",
  "prost 0.14.4",

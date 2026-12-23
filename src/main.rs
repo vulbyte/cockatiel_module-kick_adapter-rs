@@ -41,6 +41,38 @@ struct EngineIdentity {
     module: String,
 }
 
+/// Item sent through the bounded outbound queue to the Kick API worker.
+/// `Drain` is a shutdown barrier: the worker acks it only after every earlier
+/// queued message has been attempted.
+enum OutboundMessage {
+    Send(String),
+    Drain(tokio::sync::oneshot::Sender<()>),
+}
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Flush the outbound send queue on shutdown, then return. Bounded so a dead
+/// Kick API cannot hang process exit forever.
+async fn drain_outbound_queue(tx: &mpsc::Sender<OutboundMessage>, timeout: Duration) {
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    match tokio::time::timeout(timeout, tx.send(OutboundMessage::Drain(ack_tx))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            warn!("Outbound queue closed before shutdown drain");
+            return;
+        }
+        Err(_) => {
+            warn!("Timed out enqueueing shutdown drain marker");
+            return;
+        }
+    }
+    match tokio::time::timeout(timeout, ack_rx).await {
+        Ok(Ok(())) => info!("Outbound queue drained"),
+        Ok(Err(_)) => warn!("Outbound worker dropped before shutdown drain ack"),
+        Err(_) => warn!("Timed out waiting for outbound queue to drain"),
+    }
+}
+
 /// Re-register the adapter's chat commands with the engine (called on the
 /// initial connect AND after every reconnect — the engine forgets a session's
 /// commands when the socket drops).
@@ -58,21 +90,52 @@ async fn register_commands(
         module_name: module.clone(),
         module_instance_uuid7: instance.clone(),
         payload: Some(EnginePayload::Commands(Commands {
-            commands: vec![Command {
-                command_name: "timeout".to_string(),
-                command_flag: "!".to_string(),
-                command_description: "timeout a user".to_string(),
-                command_flags: vec![],
-            }],
+            commands: vec![
+                Command {
+                    command_name: "ban".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "ban a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "timeout".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "timeout a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "kick".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "kick a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "unban".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "unban a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "untimeout".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "remove a timeout from a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+            ],
             alert_on_unknown_command: false,
         })),
     };
     let mut cbuf = Vec::new();
     if commands.encode(&mut cbuf).is_ok() {
         let mut w = write.lock().await;
-        let _ = w.send(WsMessage::Binary(cbuf.into())).await;
+        let _ = w.send(WsMessage::Binary(cbuf)).await;
     }
-    info!("registered !timeout command");
+    info!("registered !ban, !timeout, !kick, !unban and !untimeout commands");
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -191,30 +254,31 @@ impl Default for KickAdapterConfig {
 
 /// Build a moderator query from the engine-routed command. The engine already
 /// parsed + routed `!ban`/`!timeout`; here we map command_name -> query and
-/// extract the target/reason from the message args (no re-parsing).
+/// extract the target/reason from the engine's `raw_args` (no re-parsing).
 fn build_mod_query(
     command_name: &str,
-    message: &str,
+    raw_args: &str,
     author: &str,
+    channel_id: &str,
     default_timeout_secs: i32,
 ) -> Option<(String, serde_json::Value)> {
-    let mut tokens = message.trim().split_whitespace();
-    let _cmd = tokens.next()?;
+    let mut tokens = raw_args.split_whitespace();
     match command_name {
         "ban" => {
             let target = tokens.next()?.trim_start_matches('@').to_string();
             if target.is_empty() {
                 return None;
             }
-            return Some((
+            Some((
                 "mod_ban".to_string(),
                 serde_json::json!({
                     "platform": "kick",
                     "handle": target,
                     "reason": tokens.collect::<Vec<_>>().join(" "),
+                    "channel_id": channel_id,
                     "actor": { "platform": "kick", "handle": author },
                 }),
-            ));
+            ))
         }
 
         "timeout" => {
@@ -239,19 +303,296 @@ fn build_mod_query(
                     reason = rest.join(" ");
                 }
             }
-            return Some((
+            Some((
                 "mod_timeout".to_string(),
                 serde_json::json!({
                     "platform": "kick",
                     "handle": target,
                     "duration_secs": duration_secs,
                     "reason": reason,
+                    "channel_id": channel_id,
                     "actor": { "platform": "kick", "handle": author },
                 }),
-            ));
+            ))
+        }
+
+        "kick" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_kick".to_string(),
+                serde_json::json!({
+                    "platform": "kick",
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": "kick", "handle": author },
+                }),
+            ))
+        }
+
+        "unban" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_unban".to_string(),
+                serde_json::json!({
+                    "platform": "kick",
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": "kick", "handle": author },
+                }),
+            ))
+        }
+
+        "untimeout" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_untimeout".to_string(),
+                serde_json::json!({
+                    "platform": "kick",
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": "kick", "handle": author },
+                }),
+            ))
         }
 
         _ => None,
+    }
+}
+
+const KICK_MODERATION_BANS_URL: &str = "https://api.kick.com/public/v1/moderation/bans";
+const KICK_USER_ID_MAP_CAP: usize = 4096;
+
+/// Bounded username/display-name (lowercase) -> Kick numeric user id map,
+/// populated from incoming chat senders and the resolved broadcaster.
+type KickUserIdMap = Arc<tokio::sync::Mutex<HashMap<String, u64>>>;
+
+fn remember_kick_user(map: &mut HashMap<String, u64>, key: &str, id: u64) {
+    let key = key.trim().trim_start_matches('@').to_ascii_lowercase();
+    if key.is_empty() || id == 0 {
+        return;
+    }
+    if !map.contains_key(&key) && map.len() >= KICK_USER_ID_MAP_CAP {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    map.insert(key, id);
+}
+
+fn remember_kick_sender(map: &mut HashMap<String, u64>, raw: &serde_json::Value, sender: &str) {
+    let Some(sender_obj) = raw.get("sender") else {
+        return;
+    };
+    let id = sender_obj.get("id").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    let Some(id) = id else {
+        return;
+    };
+    remember_kick_user(map, sender, id);
+    for field in ["username", "slug", "displayname", "display_name"] {
+        if let Some(name) = sender_obj.get(field).and_then(|v| v.as_str()) {
+            remember_kick_user(map, name, id);
+        }
+    }
+}
+
+fn resolve_kick_user_id(map: &HashMap<String, u64>, handle: &str) -> Option<u64> {
+    let key = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    map.get(&key).copied().or_else(|| {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            .map(|(_, v)| *v)
+    })
+}
+
+fn resolve_kick_broadcaster_id(channel_id: &str, map: &HashMap<String, u64>) -> Option<u64> {
+    let trimmed = channel_id.trim();
+    if let Ok(id) = trimmed.parse::<u64>() {
+        if id > 0 {
+            return Some(id);
+        }
+    }
+    resolve_kick_user_id(map, trimmed)
+}
+
+/// Kick's ban API takes duration in whole minutes, 1..=10080 (7 days).
+fn kick_timeout_minutes(duration_secs: i64) -> u32 {
+    if duration_secs <= 0 {
+        return 1;
+    }
+    let minutes = (duration_secs.saturating_add(59)) / 60;
+    minutes.clamp(1, 10080) as u32
+}
+
+fn truncate_kick_reason(reason: &str) -> String {
+    reason.chars().take(100).collect()
+}
+
+fn build_kick_ban_body(
+    broadcaster_id: u64,
+    user_id: u64,
+    reason: &str,
+    duration_minutes: Option<u32>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "broadcaster_user_id": broadcaster_id,
+        "user_id": user_id,
+    });
+    let reason = truncate_kick_reason(reason.trim());
+    if !reason.is_empty() {
+        body["reason"] = json!(reason);
+    }
+    if let Some(minutes) = duration_minutes {
+        body["duration"] = json!(minutes.clamp(1, 10080));
+    }
+    body
+}
+
+fn build_kick_unban_body(broadcaster_id: u64, user_id: u64) -> serde_json::Value {
+    json!({
+        "broadcaster_user_id": broadcaster_id,
+        "user_id": user_id,
+    })
+}
+
+/// Apply a recorded moderation action to Kick via the official public API
+/// (`/public/v1/moderation/bans`). Requires a user token with the
+/// `moderation:ban` scope.
+async fn execute_native_mod_action(
+    client: &reqwest::Client,
+    token: &str,
+    payload: &serde_json::Value,
+    user_ids: &KickUserIdMap,
+) {
+    let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let handle = payload.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let channel_id = payload
+        .get("channel_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if token.is_empty() {
+        warn!(
+            "Kick moderation {} for '{}' skipped: no KICK_OAUTH_TOKEN (re-auth with moderation:ban scope)",
+            action, handle
+        );
+        return;
+    }
+
+    let (broadcaster_resolved, target_resolved) = {
+        let map = user_ids.lock().await;
+        (
+            resolve_kick_broadcaster_id(channel_id, &map),
+            resolve_kick_user_id(&map, handle),
+        )
+    };
+    let Some(broadcaster_id) = broadcaster_resolved else {
+        warn!(
+            "Kick moderation {} for '{}': could not resolve broadcaster user id from channel '{}'",
+            action, handle, channel_id
+        );
+        return;
+    };
+    let Some(target_id) = target_resolved else {
+        warn!(
+            "Kick moderation {} for '{}': no numeric Kick user id seen for this handle (the user must chat once first)",
+            action, handle
+        );
+        return;
+    };
+
+    let result = match action {
+        "ban" => {
+            let body = build_kick_ban_body(broadcaster_id, target_id, reason, None);
+            send_kick_ban_request(client, token, reqwest::Method::POST, &body).await
+        }
+        "timeout" => {
+            let duration_secs = payload
+                .get("duration_secs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(300);
+            let minutes = kick_timeout_minutes(duration_secs);
+            let body = build_kick_ban_body(broadcaster_id, target_id, reason, Some(minutes));
+            send_kick_ban_request(client, token, reqwest::Method::POST, &body).await
+        }
+        "kick" => {
+            warn!(
+                "Kick has no kick endpoint — implementing kick for '{}' as a permanent ban (not an unban)",
+                handle
+            );
+            let body = build_kick_ban_body(broadcaster_id, target_id, reason, None);
+            send_kick_ban_request(client, token, reqwest::Method::POST, &body).await
+        }
+        "unban" | "untimeout" => {
+            let body = build_kick_unban_body(broadcaster_id, target_id);
+            send_kick_ban_request(client, token, reqwest::Method::DELETE, &body).await
+        }
+        other => Err(format!("unknown moderation action '{}'", other)),
+    };
+
+    match result {
+        Ok(()) => info!(
+            "Kick moderation {} applied to '{}' (user id {})",
+            action, handle, target_id
+        ),
+        Err(e) => warn!(
+            "Kick moderation {} failed for '{}' (user id {}): {}",
+            action, handle, target_id, e
+        ),
+    }
+}
+
+async fn send_kick_ban_request(
+    client: &reqwest::Client,
+    token: &str,
+    method: reqwest::Method,
+    body: &serde_json::Value,
+) -> Result<(), String> {
+    let req = client
+        .request(method, KICK_MODERATION_BANS_URL)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .json(body)
+        .timeout(Duration::from_secs(15));
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = res.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let text = res.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        Err(format!(
+            "{status}: {text} — re-authenticate KICK_OAUTH_TOKEN with the moderation:ban scope"
+        ))
+    } else {
+        Err(format!("{status}: {text}"))
     }
 }
 
@@ -568,6 +909,7 @@ async fn prompt_for_input_with_meta(
         link: link.to_string(),
         input_label: input_label.to_string(),
         prompt_type: prompt_type as i32,
+        fields: Vec::new(),
     };
     let container = ContainerForEngine {
         version: 3,
@@ -582,7 +924,7 @@ async fn prompt_for_input_with_meta(
     }
     {
         let mut w = write_ws.lock().await;
-        if w.send(WsMessage::Binary(buf.into())).await.is_err() {
+        if w.send(WsMessage::Binary(buf)).await.is_err() {
             return None;
         }
     }
@@ -618,6 +960,70 @@ async fn prompt_for_input_with_meta(
 /// (Centrifugo) subscriptions need BOTH: `chatroom_<id>` / `chatrooms.<id>` use
 /// the chatroom id, while `channel_<id>` uses the channel id. The channel id is
 /// the top-level `id` (with `chatroom.channel_id` as a fallback).
+/// Fetch a Kick user's avatar by id via the official public API
+/// (`GET /public/v1/users?id=<id>`, AppAccessToken). Returns `Some(url)` when the
+/// API yields a non-empty `profile_picture`; `None` on any failure.
+async fn fetch_kick_user_avatar(
+    client: &reqwest::Client,
+    token: &str,
+    user_id: &str,
+) -> Option<String> {
+    let res = client
+        .get("https://api.kick.com/public/v1/users")
+        .query(&[("id", user_id)])
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", KICK_WEB_UA)
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let json = res.json::<serde_json::Value>().await.ok()?;
+    let url = json
+        .get("data")
+        .and_then(|d| d.get(0))
+        .and_then(|u| u.get("profile_picture"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if url.is_empty() {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
+/// Fetch a Kick channel's avatar (`user.profile_pic`) from the public channel
+/// endpoint. Best-effort: empty on any failure. (Kick's chat payload carries no
+/// avatar, and the channel endpoint only covers the broadcaster.)
+async fn fetch_kick_avatar(client: &reqwest::Client, name: &str) -> String {
+    let clean = name.trim().strip_prefix('@').unwrap_or(name.trim());
+    let res = match client
+        .get(format!("https://kick.com/api/v2/channels/{clean}"))
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return String::new(),
+    };
+    if !res.status().is_success() {
+        return String::new();
+    }
+    let json = match res.json::<serde_json::Value>().await {
+        Ok(j) => j,
+        Err(_) => return String::new(),
+    };
+    json.get("user")
+        .and_then(|u| u.get("profile_pic").or_else(|| u.get("profile_picture")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
 async fn fetch_chatroom_id(
     client: &reqwest::Client,
     name: &str,
@@ -809,6 +1215,44 @@ fn normalize_chat_payload(value: serde_json::Value) -> serde_json::Value {
     value
 }
 
+/// Replace `[emote:<id>:<name>]` tokens with the Kick CDN image URL. Malformed
+/// tokens (non-numeric id, missing pieces, unterminated) are left untouched.
+fn expand_kick_emotes(content: &str) -> String {
+    const PREFIX: &str = "[emote:";
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + PREFIX.len()..];
+        let parsed = after.find(':').and_then(|colon| {
+            let id = &after[..colon];
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let name_and_close = &after[colon + 1..];
+            let close = name_and_close.find(']')?;
+            if name_and_close[..close].is_empty() {
+                return None;
+            }
+            Some((id, start + PREFIX.len() + colon + 1 + close + 1))
+        });
+        match parsed {
+            Some((id, token_end)) => {
+                out.push_str("https://files.kick.com/emotes/");
+                out.push_str(id);
+                out.push_str("/fullsize");
+                rest = &rest[token_end..];
+            }
+            None => {
+                out.push_str(PREFIX);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A `push` frame's chat message as `(sender, content, raw_payload)`, or None
 /// if it isn't a chat message (no sender/content).
 fn extract_chat_from_push(push: &serde_json::Value) -> Option<(String, String, serde_json::Value)> {
@@ -844,6 +1288,7 @@ async fn send_chat_to_engine(
     write_ws: &Arc<tokio::sync::Mutex<WsWriteHalf>>,
     identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
     channel_name: &str,
+    avatar: &str,
     sender: &str,
     content: &str,
     raw_payload: &serde_json::Value,
@@ -855,11 +1300,36 @@ async fn send_chat_to_engine(
         raw_message: Some(ChatMessage {
             platform: "kick".into(),
             raw_data: raw_payload.to_string().as_bytes().to_vec(),
-            raw_message: content.to_string(),
+            raw_message: expand_kick_emotes(content),
             user_uuid7: sender.to_string(),
             command: None,
             channel_id: channel_name.to_string(),
-            user_data: None,
+            user_data: {
+                let sender_id = raw_payload
+                    .get("sender")
+                    .and_then(|s| s.get("id"))
+                    .map(|v| {
+                        v.as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| v.as_str().map(str::to_string))
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                let mut platform_ids = std::collections::HashMap::new();
+                if !sender_id.is_empty() {
+                    platform_ids.insert("kick".to_string(), sender_id);
+                }
+                if avatar.is_empty() && platform_ids.is_empty() {
+                    None
+                } else {
+                    Some(cockatiel_client::proto::UserData {
+                        username: sender.to_string(),
+                        avatar_url: avatar.to_string(),
+                        platform_ids,
+                        ..Default::default()
+                    })
+                }
+            },
         }),
     };
     let (auth, instance, module) = {
@@ -1627,11 +2097,20 @@ async fn run_centrifugo_session(
     keepalive_secs: u64,
     write_ws_cockatiel: &Arc<tokio::sync::Mutex<WsWriteHalf>>,
     identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    shared_token: &Arc<tokio::sync::Mutex<String>>,
+    kick_user_ids: &KickUserIdMap,
     consecutive_failures: &mut u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Steps 1-4: negotiate a fresh client id, WS URL and connect token, and
     // "accept" the chatroom. Done per attempt so a reconnect always uses a
     // fresh, unexpired credentials set.
+    // Best-effort broadcaster avatar (fallback when a per-user lookup fails).
+    let broadcaster_avatar = fetch_kick_avatar(http_client, channel_name).await;
+    // App access token for per-user avatar lookups (empty => skip per-user).
+    let app_token = shared_token.lock().await.clone();
+    // id -> avatar (empty cached too, so unknown users aren't re-queried).
+    let mut avatar_cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
     let client_id = uuid::Uuid::new_v4().to_string();
     let ws_url = fetch_realtime_ws_url(http_client, base_url, &client_id).await?;
     let token = fetch_realtime_token(http_client, base_url, &client_id).await?;
@@ -1725,10 +2204,53 @@ async fn run_centrifugo_session(
                             } else if let Some(push) = parsed.get("push") {
                                 if let Some((sender, content, raw)) = extract_chat_from_push(push) {
                                     info!("[Kick Chat] {}: {}", sender, content);
+                                    // Kick chat payloads carry no avatar; resolve it
+                                    // per user id via the official API (cached). Fall
+                                    // back to the broadcaster avatar for the owner.
+                                    let sender_id = raw
+                                        .get("sender")
+                                        .and_then(|s| s.get("id"))
+                                        .map(|v| {
+                                            v.as_u64()
+                                                .map(|n| n.to_string())
+                                                .or_else(|| v.as_str().map(str::to_string))
+                                                .unwrap_or_default()
+                                        })
+                                        .unwrap_or_default();
+                                    let avatar = if !sender_id.is_empty() && !app_token.is_empty() {
+                                        match avatar_cache.get(&sender_id) {
+                                            Some(a) => a.clone(),
+                                            None => {
+                                                let a = fetch_kick_user_avatar(
+                                                    http_client,
+                                                    &app_token,
+                                                    &sender_id,
+                                                )
+                                                .await
+                                                .unwrap_or_default();
+                                                avatar_cache.insert(sender_id.clone(), a.clone());
+                                                a
+                                            }
+                                        }
+                                    } else {
+                                        String::new()
+                                    };
+                                    let avatar = if avatar.is_empty()
+                                        && sender.eq_ignore_ascii_case(channel_name)
+                                    {
+                                        broadcaster_avatar.clone()
+                                    } else {
+                                        avatar
+                                    };
+                                    {
+                                        let mut map = kick_user_ids.lock().await;
+                                        remember_kick_sender(&mut map, &raw, &sender);
+                                    }
                                     send_chat_to_engine(
                                         write_ws_cockatiel,
                                         identity,
                                         channel_name,
+                                        &avatar,
                                         &sender,
                                         &content,
                                         &raw,
@@ -1835,6 +2357,14 @@ fn stream_start_message(channel: &str, started_at: &str, title: &str) -> String 
     )
 }
 
+/// Build the exact `[stream-end]` event message.
+fn stream_end_message(channel: &str, ended_at: &str) -> String {
+    format!(
+        "[stream-end] kick: channel '{}' went offline at {}",
+        channel, ended_at
+    )
+}
+
 /// Offline→online transition detector. Emits exactly once per stream: only when
 /// the channel WAS offline and IS now live.
 fn should_emit_stream_start(was_live: bool, is_live: bool) -> bool {
@@ -1911,7 +2441,7 @@ async fn push_channel_stats(
             cockatiel_client::proto::ChannelStats {
                 platform: platform.to_string(),
                 channel: channel.to_string(),
-                viewers: viewers,
+                viewers,
                 is_live,
                 title: title.to_string(),
                 updated_at: now_unix_millis(),
@@ -1932,15 +2462,13 @@ fn now_unix_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Send a `[stream-start]` Log to the engine (broadcast to the TUI + persisted
-/// to the timeline). Reads the CURRENT session identity at send time so a
-/// reconnect's fresh credentials are used.
-async fn emit_stream_start(
+/// Send an adapter Log to the engine (broadcast to the TUI + persisted to the
+/// timeline). Reads the CURRENT session identity at send time so a reconnect's
+/// fresh credentials are used.
+async fn emit_stream_log(
     write: &Arc<tokio::sync::Mutex<WsWriteHalf>>,
     identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
-    channel: &str,
-    started_at: &str,
-    title: &str,
+    log: String,
 ) {
     let (auth, module, instance) = {
         let id = identity.lock().await;
@@ -1952,7 +2480,7 @@ async fn emit_stream_start(
         module_name: module,
         module_instance_uuid7: instance,
         payload: Some(EnginePayload::Log(cockatiel_client::proto::Log {
-            log: stream_start_message(channel, started_at, title),
+            log,
             blob: vec![],
         })),
     };
@@ -1961,7 +2489,33 @@ async fn emit_stream_start(
         let mut w = write.lock().await;
         let _ = w.send(WsMessage::Binary(buf)).await;
     }
+}
+
+/// Send a `[stream-start]` Log to the engine.
+async fn emit_stream_start(
+    write: &Arc<tokio::sync::Mutex<WsWriteHalf>>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    channel: &str,
+    started_at: &str,
+    title: &str,
+) {
+    emit_stream_log(
+        write,
+        identity,
+        stream_start_message(channel, started_at, title),
+    )
+    .await;
     info!("Emitted stream-start event for channel '{}'", channel);
+}
+
+/// Send a `[stream-end]` Log to the engine.
+async fn emit_stream_end(
+    write: &Arc<tokio::sync::Mutex<WsWriteHalf>>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    channel: &str,
+) {
+    emit_stream_log(write, identity, stream_end_message(channel, &now_utc_iso8601())).await;
+    info!("Emitted stream-end event for channel '{}'", channel);
 }
 
 /// Background task: every `poll_interval_secs`, poll Kick's channel API and
@@ -1994,6 +2548,9 @@ fn spawn_stream_monitor(
                 }
                 Ok(None) => {
                     push_channel_stats(&write, &identity, "kick", &channel, 0, false, "").await;
+                    if was_live {
+                        emit_stream_end(&write, &identity, &channel).await;
+                    }
                     was_live = false;
                 }
                 Err(_) => {} // failed poll — skip this tick quietly
@@ -2091,7 +2648,7 @@ async fn kick_stream_control_task(
         }
         {
             let mut w = write_ws.lock().await;
-            if w.send(WsMessage::Binary(qbuf.into())).await.is_err() {
+            if w.send(WsMessage::Binary(qbuf)).await.is_err() {
                 continue;
             }
         }
@@ -2138,7 +2695,7 @@ async fn kick_stream_control_task(
         let mut rbuf = Vec::new();
         if report.encode(&mut rbuf).is_ok() {
             let mut w = write_ws.lock().await;
-            let _ = w.send(WsMessage::Binary(rbuf.into())).await;
+            let _ = w.send(WsMessage::Binary(rbuf)).await;
         }
     }
 }
@@ -2243,7 +2800,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // spawns a per-message task) and a single fixed worker drains it. A reply
     // flood can't spawn unbounded tasks, and a black-holed Kick API can't leak
     // them indefinitely — at most 64 messages sit in the queue.
-    let (outbound_tx, outbound_rx) = mpsc::channel::<String>(adapter_config.outbound_queue_cap);
+    let (outbound_tx, outbound_rx) =
+        mpsc::channel::<OutboundMessage>(adapter_config.outbound_queue_cap);
     let outbound_tx_task = outbound_tx.clone();
 
     // Stream-manager wiring: the read loop forwards `stream_schedule` poll
@@ -2254,14 +2812,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token_worker = token_for_task.clone();
     tokio::spawn(async move {
         let mut outbound_rx = outbound_rx;
-        while let Some(msg) = outbound_rx.recv().await {
-            // Fresh token at send time — a reconnect may have rotated creds.
-            let token = token_worker.lock().await.clone();
-            if let Err(err) = send_kick_message(&client_worker, &token, &msg).await {
-                error!("Error sending outbound Kick message: {}", err);
+        while let Some(item) = outbound_rx.recv().await {
+            match item {
+                OutboundMessage::Send(msg) => {
+                    // Fresh token at send time — a reconnect may have rotated creds.
+                    let token = token_worker.lock().await.clone();
+                    if let Err(err) = send_kick_message(&client_worker, &token, &msg).await {
+                        error!("Error sending outbound Kick message: {}", err);
+                    }
+                }
+                OutboundMessage::Drain(ack) => {
+                    let _ = ack.send(());
+                }
             }
         }
     });
+    // Shared bounded map of Kick handles -> numeric user ids, populated from
+    // incoming chat senders (and the broadcaster slug once resolved) so the
+    // mod_execute callback can resolve a handle to the id the API requires.
+    let kick_user_ids: KickUserIdMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let kick_user_ids_task = kick_user_ids.clone();
+    let mod_client_task = http_client.clone();
+    let mod_token_task = shared_token.clone();
+
     tokio::spawn(async move {
         // Read-loop + engine-session supervisor. When the socket drops the
         // module RECONNECTS instead of going zombie on a dead socket (the old
@@ -2297,7 +2870,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut buf = Vec::new();
                                 if reply.encode(&mut buf).is_ok() {
                                     let mut w = write_task.lock().await;
-                                    let _ = w.send(WsMessage::Binary(buf.into())).await;
+                                    let _ = w.send(WsMessage::Binary(buf)).await;
                                 }
                             } else if let Some(ModulePayload::SendToPlatforms(send)) =
                                 container.payload
@@ -2305,7 +2878,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // Bounded handoff to the outbound worker — never
                                 // block the read loop and never spawn a task per
                                 // message. Overflow is dropped with a warning.
-                                match outbound_tx.try_send(send.msg) {
+                                match outbound_tx.try_send(OutboundMessage::Send(send.msg)) {
                                     Ok(()) => {}
                                     Err(mpsc::error::TrySendError::Full(_)) => {
                                         warn!(
@@ -2354,18 +2927,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let Some(cmd) = chat.command.as_ref() else {
                                     continue;
                                 };
-                                if cmd.command_name == "ban" || cmd.command_name == "timeout" {
+                                if matches!(
+                                    cmd.command_name.as_str(),
+                                    "ban" | "timeout" | "kick" | "unban" | "untimeout"
+                                ) {
                                     let author = chat
                                         .user_data
                                         .as_ref()
                                         .map(|u| u.username.clone())
                                         .unwrap_or_default();
-                                    if let Some((qid, payload)) = build_mod_query(
+                                    if chat.platform == "kick" {
+                                    if let Some((qid, mut payload)) = build_mod_query(
                                         &cmd.command_name,
-                                        &chat.raw_message,
+                                        &cmd.raw_args,
                                         &author,
+                                        &chat.channel_id,
                                         default_timeout_secs,
                                     ) {
+                                        if !chat.user_uuid7.trim().is_empty() {
+                                            payload["actor"]["uuid7"] =
+                                                serde_json::json!(chat.user_uuid7);
+                                        }
                                         let query = ContainerForEngine {
                                             version: 3,
                                             auth_token: auth.clone(),
@@ -2382,13 +2964,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let mut qbuf = Vec::new();
                                         if query.encode(&mut qbuf).is_ok() {
                                             let mut w = write_task.lock().await;
-                                            let _ = w.send(WsMessage::Binary(qbuf.into())).await;
+                                            let _ = w.send(WsMessage::Binary(qbuf)).await;
                                         }
                                     } else {
                                         error!(
                                             "Routed {} command unparseable — executing nothing (still acking)",
                                             cmd.command_name
                                         );
+                                    }
                                     }
                                 }
                                 // ACK the stage: echo the raw ChatMessage back with the
@@ -2429,9 +3012,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ) {
                                         let _ = schedule_tx.try_send(v);
                                     }
+                                } else if res.query_id == "mod_execute" {
+                                    match serde_json::from_slice::<serde_json::Value>(
+                                        &res.result_blob,
+                                    ) {
+                                        Ok(payload) => {
+                                            let client = mod_client_task.clone();
+                                            let token = mod_token_task.lock().await.clone();
+                                            let user_ids = kick_user_ids_task.clone();
+                                            tokio::spawn(async move {
+                                                execute_native_mod_action(
+                                                    &client,
+                                                    &token,
+                                                    &payload,
+                                                    &user_ids,
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                        Err(e) => warn!(
+                                            "Kick mod_execute payload parse failed: {}",
+                                            e
+                                        ),
+                                    }
                                 }
                             } else if let Some(ModulePayload::Shutdown(_)) = container.payload {
-                                info!("Engine requested shutdown — exiting");
+                                info!("Engine requested shutdown — draining outbound queue");
+                                drain_outbound_queue(&outbound_tx, SHUTDOWN_DRAIN_TIMEOUT)
+                                    .await;
                                 std::process::exit(0);
                             }
                         }
@@ -2525,38 +3133,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if channel_name.is_empty() {
-            if !force_prompt {
-                if let Some(saved) = load_adapter_config() {
-                    if let Some(saved_name) = saved.channel_name {
-                        let confirm = prompt_for_input(
-                            &write_ws_cockatiel,
-                            &mut prompt_rx,
-                            &auth_token,
-                            &module_name,
-                            &instance_uuid,
-                            "Use your saved Kick setup?",
-                            &format!(
-                                "Cockatiel found a saved Kick setup for {}.\n\n\
-                                 Press Enter to use it, or Esc to set it up again.",
-                                saved_name
-                            ),
-                            "",
-                            PromptKind::Boolean,
-                            120,
-                        )
-                        .await;
+        let saved_setup = if channel_name.is_empty() && !force_prompt {
+            load_adapter_config().and_then(|s| s.channel_name.clone().map(|n| (s, n)))
+        } else {
+            None
+        };
+        if let Some((saved, saved_name)) = saved_setup {
+            let confirm = prompt_for_input(
+                &write_ws_cockatiel,
+                &mut prompt_rx,
+                &auth_token,
+                &module_name,
+                &instance_uuid,
+                "Use your saved Kick setup?",
+                &format!(
+                    "Cockatiel found a saved Kick setup for {}.\n\n\
+                     Press Enter to use it, or Esc to set it up again.",
+                    saved_name
+                ),
+                "",
+                PromptKind::Boolean,
+                120,
+            )
+            .await;
 
-                        if confirm.is_some() {
-                                channel_name = saved_name;
-                                client_id = saved.client_id.unwrap_or_default();
-                                client_secret = saved.client_secret.unwrap_or_default();
-                                oauth_token = saved.oauth_token.unwrap_or_default();
-                            }
-                        }
-                    }
-                }
+            if confirm.is_some() {
+                channel_name = saved_name;
+                client_id = saved.client_id.unwrap_or_default();
+                client_secret = saved.client_secret.unwrap_or_default();
+                oauth_token = saved.oauth_token.unwrap_or_default();
             }
+        }
 
         if channel_name.is_empty() {
             let input = prompt_for_input(
@@ -2792,6 +3399,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         }
+        // The v2 channel id is the broadcaster's numeric user id on Kick.
+        {
+            let mut map = kick_user_ids.lock().await;
+            remember_kick_user(&mut map, &channel_name, channel_id);
+        }
 
         // Kick Kicks/subs arrive only via webhooks: start the listener (and the
         // best-effort event subscription) now that the engine connection, identity
@@ -2872,6 +3484,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 realtime_ping_secs,
                 &write_ws_cockatiel,
                 &identity,
+                &shared_token,
+                &kick_user_ids,
                 &mut consecutive_failures,
             )
             .await
@@ -2900,9 +3514,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn drain_marker_waits_for_queued_messages_in_fifo_order() {
+        let (tx, mut rx) = mpsc::channel::<OutboundMessage>(8);
+        tx.try_send(OutboundMessage::Send("one".into())).unwrap();
+        tx.try_send(OutboundMessage::Send("two".into())).unwrap();
+
+        let received = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let received_worker = received.clone();
+        let worker = tokio::spawn(async move {
+            while let Some(item) = rx.recv().await {
+                match item {
+                    OutboundMessage::Send(msg) => received_worker.lock().await.push(msg),
+                    OutboundMessage::Drain(ack) => {
+                        let _ = ack.send(());
+                        break;
+                    }
+                }
+            }
+        });
+
+        drain_outbound_queue(&tx, Duration::from_secs(2)).await;
+        worker.await.unwrap();
+        assert_eq!(*received.lock().await, vec!["one".to_string(), "two".to_string()]);
+    }
+
     #[test]
     fn ban_parses_target_and_reason() {
-        let (qid, p) = build_mod_query("ban", "!ban @user being awful", "mod", 300).unwrap();
+        let (qid, p) = build_mod_query("ban", "@user being awful", "mod", "chan-1", 300).unwrap();
         assert_eq!(qid, "mod_ban");
         assert_eq!(p["handle"], "user");
         assert_eq!(p["reason"], "being awful");
@@ -2912,7 +3551,7 @@ mod tests {
     #[test]
     fn timeout_parses_duration_and_reason() {
         let (qid, p) =
-            build_mod_query("timeout", "!timeout @user 600 spamming", "mod", 300).unwrap();
+            build_mod_query("timeout", "@user 600 spamming", "mod", "chan-1", 300).unwrap();
         assert_eq!(qid, "mod_timeout");
         assert_eq!(p["duration_secs"], 600);
         assert_eq!(p["reason"], "spamming");
@@ -2920,7 +3559,82 @@ mod tests {
 
     #[test]
     fn unrouted_command_is_none() {
-        assert!(build_mod_query("!help", "!help", "mod", 300).is_none());
+        assert!(build_mod_query("!help", "", "mod", "chan-1", 300).is_none());
+    }
+
+    #[test]
+    fn kick_parses_target_and_reason() {
+        let (qid, p) = build_mod_query("kick", "@user goodbye", "mod", "chan-1", 300).unwrap();
+        assert_eq!(qid, "mod_kick");
+        assert_eq!(p["handle"], "user");
+        assert_eq!(p["reason"], "goodbye");
+        assert_eq!(p["actor"]["handle"], "mod");
+    }
+
+    #[test]
+    fn unban_and_untimeout_parse_target_and_optional_reason() {
+        let (qid, p) = build_mod_query("unban", "@user appeal accepted", "mod", "c", 300).unwrap();
+        assert_eq!(qid, "mod_unban");
+        assert_eq!(p["platform"], "kick");
+        assert_eq!(p["handle"], "user");
+        assert_eq!(p["reason"], "appeal accepted");
+        assert_eq!(p["channel_id"], "c");
+        assert_eq!(p["actor"]["handle"], "mod");
+
+        let (qid, p) = build_mod_query("untimeout", "@user", "mod", "c", 300).unwrap();
+        assert_eq!(qid, "mod_untimeout");
+        assert_eq!(p["handle"], "user");
+        assert_eq!(p["reason"], "");
+    }
+
+    #[test]
+    fn kick_timeout_minutes_rounds_up_and_clamps() {
+        assert_eq!(kick_timeout_minutes(0), 1);
+        assert_eq!(kick_timeout_minutes(-5), 1);
+        assert_eq!(kick_timeout_minutes(1), 1);
+        assert_eq!(kick_timeout_minutes(60), 1);
+        assert_eq!(kick_timeout_minutes(61), 2);
+        assert_eq!(kick_timeout_minutes(600), 10);
+        assert_eq!(kick_timeout_minutes(10080 * 60), 10080);
+        assert_eq!(kick_timeout_minutes(i64::MAX), 10080);
+    }
+
+    #[test]
+    fn kick_ban_body_omits_duration_for_permanent_and_truncates_reason() {
+        let long_reason = "x".repeat(150);
+        let body = build_kick_ban_body(10, 20, &long_reason, None);
+        assert_eq!(body["broadcaster_user_id"], 10);
+        assert_eq!(body["user_id"], 20);
+        assert_eq!(body["reason"].as_str().unwrap().chars().count(), 100);
+        assert!(body.get("duration").is_none());
+
+        let timed = build_kick_ban_body(10, 20, "", Some(15));
+        assert_eq!(timed["duration"], 15);
+        assert!(timed.get("reason").is_none());
+
+        let clamped = build_kick_ban_body(10, 20, "r", Some(99999));
+        assert_eq!(clamped["duration"], 10080);
+    }
+
+    #[test]
+    fn kick_unban_body_has_ids() {
+        let body = build_kick_unban_body(11, 22);
+        assert_eq!(body["broadcaster_user_id"], 11);
+        assert_eq!(body["user_id"], 22);
+    }
+
+    #[test]
+    fn kick_user_map_remembers_sender_and_resolves_case_insensitively() {
+        let mut map = HashMap::new();
+        let raw = json!({"sender": {"id": 925120, "username": "Wubbers", "slug": "wubbers"}});
+        remember_kick_sender(&mut map, &raw, "Wubbers");
+        remember_kick_user(&mut map, "@Streamer", 42);
+        assert_eq!(resolve_kick_user_id(&map, "@wubbers"), Some(925120));
+        assert_eq!(resolve_kick_user_id(&map, "WUBBERS"), Some(925120));
+        assert_eq!(resolve_kick_user_id(&map, "streamer"), Some(42));
+        assert_eq!(resolve_kick_user_id(&map, "unknown"), None);
+        assert_eq!(resolve_kick_broadcaster_id("42", &map), Some(42));
+        assert_eq!(resolve_kick_broadcaster_id("streamer", &map), Some(42));
     }
 
     #[test]
@@ -2957,6 +3671,14 @@ mod tests {
     fn stream_start_message_defaults_title_to_empty() {
         let msg = stream_start_message("vulbyte", "2026-09-24T10:00:00.000Z", "");
         assert!(msg.ends_with("— title: \"\""));
+    }
+
+    #[test]
+    fn stream_end_message_formats_exact_message() {
+        assert_eq!(
+            stream_end_message("vulbyte", "2026-09-24T12:00:00Z"),
+            "[stream-end] kick: channel 'vulbyte' went offline at 2026-09-24T12:00:00Z"
+        );
     }
 
     #[tokio::test]
@@ -3120,6 +3842,52 @@ mod tests {
         assert!(extract_chat_from_push(&push).is_none());
         assert!(extract_chat_from_push(&json!({ "pub": {} })).is_none());
         assert!(extract_chat_from_push(&json!({})).is_none());
+    }
+
+    #[test]
+    fn expands_single_emote() {
+        assert_eq!(
+            expand_kick_emotes("[emote:37226:catJAM]"),
+            "https://files.kick.com/emotes/37226/fullsize"
+        );
+    }
+
+    #[test]
+    fn expands_multiple_emotes() {
+        assert_eq!(
+            expand_kick_emotes("[emote:1:a][emote:2:b]"),
+            "https://files.kick.com/emotes/1/fullsizehttps://files.kick.com/emotes/2/fullsize"
+        );
+    }
+
+    #[test]
+    fn expands_emote_at_start_and_end() {
+        assert_eq!(
+            expand_kick_emotes("[emote:1:a] hi [emote:2:b]"),
+            "https://files.kick.com/emotes/1/fullsize hi https://files.kick.com/emotes/2/fullsize"
+        );
+    }
+
+    #[test]
+    fn leaves_surrounding_text_and_unicode_unchanged() {
+        assert_eq!(
+            expand_kick_emotes("héllo [emote:9:wave] 世界"),
+            "héllo https://files.kick.com/emotes/9/fullsize 世界"
+        );
+        assert_eq!(expand_kick_emotes("plain unicode 🦜"), "plain unicode 🦜");
+    }
+
+    #[test]
+    fn leaves_malformed_emote_tokens_unchanged() {
+        for token in [
+            "[emote:abc:x]",
+            "[emote::x]",
+            "[emote:1:]",
+            "[emote:1:x",
+            "[emote1:x]",
+        ] {
+            assert_eq!(expand_kick_emotes(token), token);
+        }
     }
 
     #[test]

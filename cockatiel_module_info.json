@@ -78,5 +78,6 @@
     "adapter:channel-stats",
     "adapter:stream-control"
   ],
-  "setup_url": "https://kick.com/settings/developer"
+  "setup_url": "https://kick.com/settings/developer",
+  "adapter": true
 }
